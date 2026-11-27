@@ -2,7 +2,6 @@ import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
 import { textResponse } from '../utils/mcp-response'
 import { searchPatchOps } from '../repositories/patches-repo'
-import { parseJsonArray } from '../utils/json'
 
 export interface SearchPatchesOptions {
   defName?: string
@@ -48,7 +47,7 @@ export function searchPatches(db: Database, options: SearchPatchesOptions = {}):
   const total = results[0]?.total ?? 0
 
   const rows = results.map(row => {
-    const targetDefs = parseJsonArray(row.targetDefs, String)
+    const targetDefs = JSON.parse(row.targetDefs) as string[]
     return {
       row,
       targetDefs,
@@ -72,7 +71,7 @@ export function searchPatches(db: Database, options: SearchPatchesOptions = {}):
 
   if (total === 0) {
     const hint = options.defName
-      ? ' No patch touches this defName — it may be unpatched, or patches were indexed with --skip-patches (targetDefs backfill needs evaluation).'
+      ? ' No evaluated operation matched or introduced this defName with the given filters.'
       : ''
     return {
       ...textResponse(`No patch operations found.${hint}`),

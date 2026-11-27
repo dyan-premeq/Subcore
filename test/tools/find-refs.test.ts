@@ -3,9 +3,9 @@ import { Database } from 'bun:sqlite'
 import { join } from 'node:path'
 import { findRefs } from '../../src/tools/find-refs'
 import { ensureSchema } from '../../src/db/schema'
-import { indexSourceFiles } from '../../src/scripts/index-source'
+import { indexSourceFiles } from '../../src/sync/source-index'
 import { replaceMods, type ModInsertRow } from '../../src/repositories/mods-repo'
-import { replaceDefs } from '../../src/repositories/defs-repo'
+import { insertRawDefs, insertFinalDefs } from '../../src/repositories/defs-repo'
 import { replacePatchOps } from '../../src/repositories/patches-repo'
 import { replaceHarmonyPatches } from '../../src/repositories/harmony-repo'
 import { PathSandbox } from '../../src/utils/path-sandbox'
@@ -19,7 +19,7 @@ const sandbox = new PathSandbox(join(import.meta.dir, '../fixtures/game-root'))
 
 let db: Database
 
-function mod(packageId: string, modId: number, loadOrder: number, assetPath: string): ModInsertRow {
+function mod(packageId: string, loadOrder: number, assetPath: string): ModInsertRow {
   return {
     packageId,
     name: packageId,
@@ -36,15 +36,15 @@ function mod(packageId: string, modId: number, loadOrder: number, assetPath: str
 beforeAll(async () => {
   db = new Database(':memory:')
   ensureSchema(db)
-  await indexSourceFiles(db, sandbox.basePath)
+  await indexSourceFiles(db, [{ dir: sandbox.basePath, prefix: '' }], [], true)
 
   replaceMods(db, [
-    mod('ludeon.rimworld', 1, 0, ''),
-    mod('beta.mod', 2, 1, 'Mods/BetaCore'),
+    mod('ludeon.rimworld', 0, ''),
+    mod('beta.mod', 1, 'Mods/BetaCore'),
   ])
 
   // Ref_Thing is defined twice; beta.mod wins the load-order override chain
-  replaceDefs(db, [
+  insertRawDefs(db, [
     {
       defName: 'Ref_Thing',
       defType: 'ThingDef',
@@ -52,9 +52,7 @@ beforeAll(async () => {
       loadOrder: 0,
       label: 'vanilla',
       filePath: 'Defs/ThingDefs/Ref_Thing.xml',
-      mayRequire: null,
       rawPayload: '{}',
-      mergedPayload: '{}',
     },
     {
       defName: 'Ref_Thing',
@@ -63,11 +61,14 @@ beforeAll(async () => {
       loadOrder: 1,
       label: 'beta',
       filePath: 'Mods/BetaCore/Defs/Ref_Thing.xml',
-      mayRequire: null,
       rawPayload: '{}',
-      mergedPayload: '{}',
     },
   ])
+
+  insertFinalDefs(db, [{
+    defName: 'Ref_Thing', defType: 'ThingDef', modId: 2, loadOrder: 1, label: 'beta',
+    filePath: 'Mods/BetaCore/Defs/Ref_Thing.xml', payload: '{}', changedBy: [2],
+  }])
 
   replacePatchOps(db, [
     {
@@ -76,7 +77,6 @@ beforeAll(async () => {
       seq: 0,
       opClass: 'patchoperationreplace',
       xpath: 'Defs/ThingDef[defName="Ref_Thing"]/label',
-      xpathNorm: null,
       targetDefs: ['Ref_Thing'],
       status: 'applied',
     },
@@ -132,10 +132,10 @@ describe('find_refs', () => {
     )
     expect(text).toContain('Mods/RefTraceMod/Source-decompiled/ManyRefs.cs:7:')
 
-    // def section: both defining mods, load-order winner marked effective
+    // def section: only the surviving definition
     expect(text).toContain('Def definitions:')
     expect(text).toContain(
-      'ThingDef — defined by ludeon.rimworld → beta.mod, effective: beta.mod',
+      '[ThingDef] beta.mod — Mods/BetaCore/Defs/Ref_Thing.xml',
     )
 
     // patch section
@@ -223,13 +223,6 @@ describe('find_refs', () => {
     expect(Object.keys(sc).sort()).toEqual(['defs', 'harmony', 'patches', 'sourceGroups'])
 
     expect(sc.defs).toEqual([
-      {
-        defType: 'ThingDef',
-        packageId: 'ludeon.rimworld',
-        loadOrder: 0,
-        filePath: 'Defs/ThingDefs/Ref_Thing.xml',
-        effective: false,
-      },
       {
         defType: 'ThingDef',
         packageId: 'beta.mod',

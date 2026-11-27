@@ -250,7 +250,7 @@ function resolveScopePaths(sandboxRoot: string, scope: SearchScope): ScopeResolu
   if (scope === 'mods') {
     return existsSync(modsRoot)
       ? { paths: ['Mods'] }
-      : { guidance: 'No mods imported yet. Run import-mods + build, or use scope "vanilla".' }
+      : { guidance: 'No mods imported yet. Run bun run sync or use scope "vanilla".' }
   }
 
   const dir = `Mods/${escapePackageDirName(scope)}`
@@ -376,7 +376,7 @@ export async function searchSource(
   if (options.loadedOnly && !(options.manifest !== undefined ? options.manifest : readManifest())) {
     return textResponse(
       normalized +
-        '\n\n[Note] No mods manifest found (import-mods never ran); loaded_only was ignored.',
+        '\n\n[Note] No mods manifest found. Run bun run sync to enable loaded_only filtering.',
     )
   }
 

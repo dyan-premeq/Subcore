@@ -17,17 +17,8 @@
     "start": "bun src/stdio.ts",
     "start:http": "bun src/http.ts",
     "sync": "bun src/scripts/sync.ts",
-    "clean": "bun src/scripts/clean-db.ts",
-    "index:defs": "bun src/scripts/index-defs.ts",
-    "index:csharp": "bun src/scripts/index-csharp.ts",
-    "index:source": "bun src/scripts/index-source.ts",
-    "index:patches": "bun src/scripts/index-patches.ts",
     "regression:patches": "bun src/scripts/regression-patches.ts",
-    "build": "bun run clean && bun run index:mods && bun run index:defs && bun run index:patches && bun run index:csharp && bun run index:source",
-    "type-check": "tsc",
-    "index:mods": "bun src/scripts/index-mods.ts",
-    "import:mods": "bun src/scripts/import-mods.ts",
-    "import:vanilla": "bun src/scripts/import-vanilla.ts"
+    "type-check": "tsc"
   },
   "dependencies": {
     "@modelcontextprotocol/server": "^2.4.0",

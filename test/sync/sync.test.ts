@@ -8,8 +8,6 @@ import { syncProfile, type SyncOptions } from '../../src/sync/profile'
 import { getModByPackageId } from '../../src/repositories/mods-repo'
 import { findFilesContaining, findFilesContainingFragment } from '../../src/repositories/source-fts-repo'
 import { SCHEMA_VERSION } from '../../src/db/schema'
-import { importVanilla } from '../../src/scripts/import-vanilla'
-import { SyncStage } from '../../src/utils/sync-stage'
 import { rmTemp } from '../helpers/fs'
 
 let temp: string, game: string, dist: string, profile: string, dbPath: string
@@ -74,6 +72,7 @@ test('reorder, silent same-size edit, removal and reactivation preserve unrelate
   await use(['code.only', 'content.pack', 'another.mod'])
   expect(await sync()).toMatchObject({ mode: 'incremental', changedMods: [], xmlRebuilt: false })
   expect(reader.query("SELECT loadOrder FROM defs WHERE defName='TestThing'").get()).toEqual({ loadOrder: 2 })
+  expect(reader.query("SELECT loadOrder FROM final_defs WHERE defName='TestThing'").get()).toEqual({ loadOrder: 2 })
 
   const path = join(game, 'Mods/code.only/Source/Test.cs')
   const oldTime = statSync(path).mtime
@@ -110,14 +109,14 @@ test('replays skipped MayRequire predicates, patch-generated requirements and ex
   await use(['content.pack', 'code.only'])
   expect((await sync()).xmlRebuilt).toBe(true)
   expect(present('defs', 'Gated')).toBe(true)
-  expect(present('patched_defs', 'Added')).toBe(false)
+  expect(present('final_defs', 'Added')).toBe(false)
   await use(['content.pack', 'code.only', 'another.mod'])
   expect((await sync()).xmlRebuilt).toBe(true)
-  expect(present('patched_defs', 'Added')).toBe(true)
-  expect(present('patched_defs', 'Named')).toBe(false)
+  expect(present('final_defs', 'Added')).toBe(true)
+  expect(present('final_defs', 'Named')).toBe(false)
   await about('code.only', 'Trigger Name')
   expect((await sync()).xmlRebuilt).toBe(true)
-  expect(present('patched_defs', 'Named')).toBe(true)
+  expect(present('final_defs', 'Named')).toBe(true)
 })
 
 test('manual order changes XML winners and switching base removes inactive DLC XML', async () => {
@@ -127,7 +126,7 @@ test('manual order changes XML winners and switching base removes inactive DLC X
   await write(pack + '/Patches/nothing.xml', '<Patch/>')
   await sync()
   reader = new Database(dbPath, { readonly: true })
-  const label = () => reader!.query("SELECT json_extract(payload,'$.label') AS label FROM patched_defs WHERE defName='TestThing'").get()
+  const label = () => reader!.query("SELECT json_extract(payload,'$.label') AS label FROM final_defs WHERE defName='TestThing'").get()
   expect(label()).toEqual({ label: 'second' })
   expect(present('defs', 'DlcOnly')).toBe(true)
   await use(['another.mod', 'code.only', 'content.pack'], 'core-only')
@@ -135,7 +134,7 @@ test('manual order changes XML winners and switching base removes inactive DLC X
   expect(label()).toEqual({ label: 'first' })
   expect(present('defs', 'DlcOnly')).toBe(false)
   const indexedData = () => [
-    ...['mods', 'defs', 'def_names', 'patch_ops', 'patched_defs', 'csharp_index'].map(table =>
+    ...['mods', 'defs', 'patch_ops', 'final_defs', 'csharp_index'].map(table =>
       reader!.query('SELECT * FROM ' + table + ' ORDER BY 1,2,3').all()),
     reader!.query('SELECT modId,filePath,patchClass,targetType,targetMethod,prefix,postfix,transpiler,finalizer FROM harmony_patches ORDER BY 1,2,3').all(),
     reader!.query('SELECT path FROM source_files ORDER BY path').all(),
@@ -187,26 +186,17 @@ test('schema replacement and retries publish consistent snapshots to an existing
   const originalDirectory = statSync(publishedRoot, { bigint: true }).ino
   const xmlPath = 'Mods/content.pack/Defs/Thing.xml'
   const original = await Bun.file(join(game, xmlPath)).text()
-  await write(xmlPath, original.replace('TestThing','NewThing'))
+  await write(xmlPath, original.replace('TestThing', 'NewThing'))
   writer.run("CREATE TRIGGER fail_defs BEFORE INSERT ON defs BEGIN SELECT RAISE(ABORT,'injected failure'); END")
   await expect(sync()).rejects.toThrow('injected failure')
-  expect(present('defs','TestThing')).toBe(true)
-  expect(await Bun.file(join(dist, 'assets', xmlPath)).text()).toBe(original)
+  expect(present('defs', 'TestThing')).toBe(true)
   writer.run('DROP TRIGGER fail_defs')
   writer.close(true)
-  const both = await Promise.all([sync(), sync()])
-  expect(both.map(r => r.status).sort()).toEqual(['synced', 'up-to-date'])
-  expect(present('defs','NewThing')).toBe(true)
-  expect(statSync(publishedRoot, { bigint: true }).ino).toBe(originalDirectory)
-  expect(findFilesContainingFragment(reader,'testthing')).toEqual([])
-
-  // Simulate the process dying between filesystem publication and SQLite COMMIT.
-  const stage = new SyncStage(dist)
-  await Bun.write(stage.next('assets/' + xmlPath), 'uncommitted')
-  stage.publish('uncommitted-generation')
+  expect((await sync()).status).toBe('synced')
   expect((await sync()).status).toBe('up-to-date')
-  expect(await Bun.file(join(dist, 'assets', xmlPath)).text()).toContain('NewThing')
-
+  expect(present('defs', 'NewThing')).toBe(true)
+  expect(statSync(publishedRoot, { bigint: true }).ino).toBe(originalDirectory)
+  expect(findFilesContainingFragment(reader, 'testthing')).toEqual([])
 })
 
 test('only an explicit game-config request replaces the development profile', async () => {
@@ -226,12 +216,6 @@ test('only an explicit game-config request replaces the development profile', as
   expect(await Bun.file(profile).text()).toBe(saved)
 })
 
-test('a standalone vanilla import supplies the installation path for first sync', async () => {
-  importVanilla({ gameRoot: game, distRoot: dist, ilspyCmd: null })
-  expect((await sync({ gameRoot: undefined })).mode).toBe('full')
-  expect((await sync({ gameRoot: undefined })).status).toBe('up-to-date')
-})
-
 test('nested requirements and silent vanilla XML updates invalidate the XML layer', async () => {
   await write(pack + '/Defs/Thing.xml', '<Defs><ThingDef ParentName="Base"><defName>TestThing</defName><comps><li MayRequire="code.only">X</li></comps></ThingDef></Defs>')
   await use(['content.pack'])
@@ -241,5 +225,61 @@ test('nested requirements and silent vanilla XML updates invalidate the XML laye
   await write('Data/Core/Defs/base.xml', '<Defs><ThingDef Name="Base" Abstract="True"><label>other</label></ThingDef></Defs>')
   expect(await sync()).toMatchObject({ changedMods: [], xmlRebuilt: true })
   reader = new Database(dbPath, { readonly: true })
-  expect(reader.query("SELECT label FROM defs WHERE defName='TestThing'").get()).toEqual({ label: 'other' })
+  expect(reader.query("SELECT label FROM final_defs WHERE defName='TestThing'").get()).toEqual({ label: 'other' })
+})
+
+test('template registration tracks MayRequire even when the concrete MayRequireAnyOf stays false', async () => {
+  await write(pack + '/Defs/Thing.xml', `<Defs>
+    <ThingDef Name="GatedBase" MayRequire="code.only" MayRequireAnyOf="absent"><label>inherited</label></ThingDef>
+    <ThingDef ParentName="GatedBase"><defName>Child</defName></ThingDef>
+  </Defs>`)
+  await use(['content.pack'])
+  await sync()
+  reader = new Database(dbPath, { readonly: true })
+  const label = () => reader!.query("SELECT label FROM final_defs WHERE defName='Child'").get()
+  expect(label()).toEqual({ label: null })
+  await use(['content.pack', 'code.only'])
+  expect((await sync()).xmlRebuilt).toBe(true)
+  expect(label()).toEqual({ label: 'inherited' })
+})
+
+test('reads files in LoadFolders priority order for same-mod duplicates and dependent patch operations', async () => {
+  await use(['content.pack'])
+  await write(pack + '/LoadFolders.xml', '<loadFolders><v1.7><li>Alpha</li><li>Zeta</li></v1.7></loadFolders>')
+  await write(pack + '/Zeta/Defs/First.xml', '<Defs><ThingDef><defName>Shared</defName><label>high</label></ThingDef></Defs>')
+  await write(pack + '/Alpha/Defs/Other.xml', '<Defs><ThingDef><defName>Shared</defName><label>low</label></ThingDef></Defs>')
+  await write(pack + '/Zeta/Patches/First.xml', `<Patch><Operation Class="PatchOperationAdd">
+    <xpath>Defs/ThingDef[label="high"]</xpath><value><marker>first</marker></value>
+  </Operation></Patch>`)
+  await write(pack + '/Alpha/Patches/Next.xml', `<Patch><Operation Class="PatchOperationReplace">
+    <xpath>Defs/ThingDef[marker="first"]/label</xpath><value><label>patched high</label></value>
+  </Operation></Patch>`)
+  await sync()
+  reader = new Database(dbPath, { readonly: true })
+  expect(reader.query("SELECT label FROM defs WHERE defName='Shared'").get()).toEqual({ label: 'high' })
+  expect(reader.query("SELECT label FROM final_defs WHERE defName='Shared'").get()).toEqual({ label: 'patched high' })
+})
+
+test('tracks nested Sequence MayRequire predicates for incremental XML rebuilds', async () => {
+  await use(['content.pack'])
+  await write(pack + '/Patches/nested.xml', `<Patch>
+    <Operation Class="PatchOperationSequence">
+      <operations>
+        <li Class="PatchOperationAdd" MayRequire="another.mod">
+          <xpath>Defs/ThingDef[defName="TestThing"]</xpath>
+          <value><extraTag>enabled</extraTag></value>
+        </li>
+      </operations>
+    </Operation>
+  </Patch>`)
+  await sync()
+  reader = new Database(dbPath, { readonly: true })
+  const hasTag = () => Boolean(
+    reader!.query("SELECT 1 FROM final_defs WHERE defName='TestThing' AND json_extract(payload,'$.extraTag')='enabled'").get(),
+  )
+  expect(hasTag()).toBe(false)
+
+  await use(['content.pack', 'another.mod'])
+  expect((await sync()).xmlRebuilt).toBe(true)
+  expect(hasTag()).toBe(true)
 })

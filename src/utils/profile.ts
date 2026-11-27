@@ -5,6 +5,7 @@ import type { Profile } from '../types'
 import { modsConfigFromEnv, profilePathFromEnv } from './env'
 import {
   PRODUCT_PACKAGE_IDS,
+  discoverBaseMods,
   normalizePackageId,
   parseVersionTuple,
 } from './mod-discovery'
@@ -181,6 +182,28 @@ export function readPlayerActiveMods(modsConfigPath?: string): string[] | null {
   } catch {
     return null
   }
+}
+
+export async function snapshotProfileFromGameConfig(
+  outPath: string,
+  modsConfigPath?: string,
+  gameRoot?: string,
+): Promise<Profile> {
+  const active = readPlayerActiveMods(modsConfigPath)
+  if (active === null) {
+    throw new Error('Could not read ModsConfig.xml. Set SUBCORE_MODS_CONFIG or pass --mods-config <path>.')
+  }
+
+  const installed = gameRoot ? discoverBaseMods({ gameRoot }).map(mod => mod.packageId) : undefined
+  const profile = profileFromModsConfig(active, 'from-game-config', installed)
+  const json = JSON.stringify(profile, null, 2)
+  if (!existsSync(outPath) || readFileSync(outPath, 'utf8') !== json) {
+    await Bun.write(outPath, json)
+  }
+  console.error(
+    `Profile snapshot written to ${outPath} (${profile.mods.length} listed packages, autoOrder=false).`,
+  )
+  return profile
 }
 
 // #endregion

@@ -1,7 +1,6 @@
 import type { Database } from 'bun:sqlite'
 import { join } from 'node:path'
-import { getModByPackageId, listProfileMods } from '../repositories/mods-repo'
-import { insertFromManifest } from '../scripts/index-mods'
+import { getModByPackageId, insertFromManifest, listProfileMods } from '../repositories/mods-repo'
 import type { ModsManifest } from '../types'
 import { conditionResults, XmlConditions, type XmlPredicates } from '../utils/xml-conditions'
 import { hashValues } from './fingerprints'
@@ -22,7 +21,7 @@ interface IndexUpdate {
 
 export async function refreshIndexes(
   db: Database, manifest: ModsManifest, prior: ModsManifest | null, update: IndexUpdate,
-  assets: string, asset: (prefix: string) => string,
+  assets: string,
 ) {
   const { full, vanillaSource, vanillaXml, foldersChanged, changed } = update
   const before = listProfileMods(db)
@@ -32,18 +31,18 @@ export async function refreshIndexes(
   const removed = before.filter(row => row.assetPath && !active.has(row.packageId))
   const changedPackages = new Set(changed)
   const localDirs = mods.filter(m => changedPackages.has(m.packageId)).map(m => m.assetPath)
-  const directory = (prefix: string) => ({ prefix, dir: asset(prefix) })
+  const directory = (prefix: string) => ({ prefix, dir: join(assets, prefix) })
   const codeDirs = (vanillaSource ? ['Source', ...localDirs] : localDirs).map(directory)
   const ids: (number | null)[] = [...removed.map(m => m.modId), ...changed.map(id => getModByPackageId(db, id)!.modId)]
   if (vanillaSource) ids.push(null)
   if (codeDirs.length || removed.length) {
-    const { indexCsharp } = await import('../scripts/index-csharp')
-    await indexCsharp(db, assets, codeDirs, ids, full)
+    const { indexCsharp } = await import('./csharp-index')
+    await indexCsharp(db, codeDirs, ids, full)
   }
   const sourceDirs = vanillaXml ? [...codeDirs, directory('Defs'), directory('Patches')] : codeDirs
   if (sourceDirs.length || removed.length) {
-    const { indexSourceFiles } = await import('../scripts/index-source')
-    await indexSourceFiles(db, assets, sourceDirs, removed.map(m => m.assetPath), full)
+    const { indexSourceFiles } = await import('./source-index')
+    await indexSourceFiles(db, sourceDirs, removed.map(m => m.assetPath), full)
   }
 
   let predicates = update.predicates
@@ -51,15 +50,13 @@ export async function refreshIndexes(
     hashValues(xmlOwners(prior)) !== hashValues(xmlOwners(manifest)) ||
     hashValues(conditionResults(predicates, prior.mods)) !== hashValues(conditionResults(predicates, mods))
   if (xmlRebuilt) {
-    const { indexDefs } = await import('../scripts/index-defs')
-    const { indexPatches } = await import('../scripts/index-patches')
+    const { indexXml } = await import('./xml-index')
     const trace = new XmlConditions()
-    await indexDefs(db, asset('Defs'), join(assets, 'Mods'), manifest, trace, asset)
-    await indexPatches(db, asset('Defs'), asset('Patches'), join(assets, 'Mods'), manifest, {}, trace, asset)
+    await indexXml(db, manifest, assets, trace)
     predicates = trace.snapshot()
   } else if (before.some(row => manifest.mods[row.loadOrder]?.packageId !== row.packageId)) {
     // XML owners retain relative order, but a code-only insertion can shift their published order numbers.
-    for (const table of ['defs', 'def_names']) {
+    for (const table of ['defs', 'final_defs']) {
       db.run('UPDATE ' + table + ' AS d SET loadOrder=m.loadOrder FROM mods m WHERE d.modId=m.modId AND d.loadOrder<>m.loadOrder')
     }
   }

@@ -2,29 +2,6 @@ import { file } from 'bun'
 import { PathSandbox } from '../utils/path-sandbox'
 import { textResponse } from '../utils/mcp-response'
 
-export async function readFileImpl(
-  sandbox: PathSandbox,
-  path: string,
-  startLine: number = 1,
-  lineCount: number = 400,
-) {
-  const fullPath = sandbox.validateAndResolve(path)
-  const content = await file(fullPath).text()
-  const lines = content.split(/\r?\n/)
-  const totalLines = lines.length
-
-  const startIndex = startLine - 1
-  const endIndex = Math.min(startIndex + lineCount, totalLines)
-  const outputLines = lines.slice(startIndex, endIndex)
-
-  return {
-    content: outputLines.join('\n'),
-    totalLines,
-    startLine,
-    endLine: startIndex + outputLines.length,
-  }
-}
-
 export async function readFile(
   sandbox: PathSandbox,
   path: string,
@@ -32,41 +9,36 @@ export async function readFile(
   lineCount: number = 400,
 ) {
   try {
-    const result = await readFileImpl(sandbox, path, startLine, lineCount)
+    const fullPath = sandbox.validateAndResolve(path)
+    const lines = (await file(fullPath).text()).split(/\r?\n/)
+    const totalLines = lines.length
 
-    if (startLine > result.totalLines) {
+    if (startLine > totalLines) {
       return textResponse(
-        `[Error] Start line ${startLine} is out of bounds (File has ${result.totalLines} lines).`,
+        `[Error] Start line ${startLine} is out of bounds (File has ${totalLines} lines).`,
       )
     }
 
-    let outputContent = result.content
+    const startIndex = startLine - 1
+    const endLine = Math.min(startIndex + lineCount, totalLines)
+    const outputLines = lines.slice(startIndex, endLine)
 
-    if (result.endLine < result.totalLines) {
-      const lines = result.content.split('\n')
-      lines.push(
-        `\n[TRUNCATED] Showing ${lines.length}/${result.totalLines} lines.`,
+    if (endLine < totalLines) {
+      outputLines.push(
+        `\n[TRUNCATED] Showing ${outputLines.length}/${totalLines} lines.`,
+        `(Tip: Continue reading using \`start_line\`: ${endLine + 1})`,
       )
-      lines.push(
-        `(Tip: Continue reading using \`start_line\`: ${result.endLine + 1})`,
-      )
-      outputContent = lines.join('\n')
     }
 
-    return textResponse(outputContent)
+    return textResponse(outputLines.join('\n'))
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
-
     if (fsError.code === 'ENOENT') {
       throw new Error(`File not found: ${path}`)
     }
-
     if (fsError.code === 'EISDIR') {
-      throw new Error(
-        `Path is a directory: ${path}. Use \`list_directory\` instead.`,
-      )
+      throw new Error(`Path is a directory: ${path}. Use \`list_directory\` instead.`)
     }
-
     throw error
   }
 }

@@ -4,47 +4,6 @@ import { PathSandbox } from '../utils/path-sandbox'
 import { textResponse } from '../utils/mcp-response'
 import { compareStrings } from '../utils/compare'
 
-interface DirectoryEntry {
-  name: string
-  type: 'directory' | 'file'
-}
-
-interface ListDirectoryResult {
-  entries: DirectoryEntry[]
-  total: number
-}
-
-export async function listDirectoryImpl(
-  sandbox: PathSandbox,
-  path: string = '',
-  limit: number = 100,
-): Promise<ListDirectoryResult> {
-  const fullPath = sandbox.validateAndResolve(path)
-
-  const files = (await readdir(fullPath, { withFileTypes: true }))
-    .filter(f => !f.name.startsWith('.'))
-    .sort((a, b) => {
-      if (a.isDirectory() !== b.isDirectory()) {
-        return a.isDirectory() ? -1 : 1
-      }
-
-      return compareStrings(a.name, b.name)
-    })
-
-  const total = files.length
-  const slicedFiles = files.slice(0, limit)
-
-  const entries: DirectoryEntry[] = slicedFiles.map(
-    entry =>
-      ({
-        name: entry.name,
-        type: entry.isDirectory() ? 'directory' : 'file',
-      }) as const,
-  )
-
-  return { entries, total }
-}
-
 /** Registered as outputSchema for list_directory in server.ts. */
 export const listDirectoryOutputSchema = z.object({
   total: z.number(),
@@ -59,13 +18,24 @@ export async function listDirectory(
   limit: number = 100,
 ) {
   try {
-    const { entries, total } = await listDirectoryImpl(sandbox, path, limit)
+    const fullPath = sandbox.validateAndResolve(path)
+    const files = (await readdir(fullPath, { withFileTypes: true }))
+      .filter(f => !f.name.startsWith('.'))
+      .sort((a, b) =>
+        a.isDirectory() !== b.isDirectory()
+          ? (a.isDirectory() ? -1 : 1)
+          : compareStrings(a.name, b.name),
+      )
 
-    const formatted = entries
+    const total = files.length
+    const entries = files.slice(0, limit).map(entry => ({
+      name: entry.name,
+      type: (entry.isDirectory() ? 'directory' : 'file') as 'directory' | 'file',
+    }))
+
+    let finalOutput = entries
       .map(e => (e.type === 'directory' ? `${e.name}/` : e.name))
-      .join('\n')
-
-    let finalOutput = formatted || 'Directory is empty'
+      .join('\n') || 'Directory is empty'
 
     if (entries.length < total) {
       finalOutput += `\n[TRUNCATED] Showing ${entries.length}/${total} items.`
@@ -78,17 +48,12 @@ export async function listDirectory(
     }
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
-
     if (fsError.code === 'ENOENT') {
       throw new Error(`Directory not found: ${path || '/'}`)
     }
-
     if (fsError.code === 'ENOTDIR') {
-      throw new Error(
-        `Path is not a directory: ${path}. Use read_file tool instead.`,
-      )
+      throw new Error(`Path is not a directory: ${path}. Use read_file tool instead.`)
     }
-
     throw error
   }
 }

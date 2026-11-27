@@ -73,12 +73,12 @@ bun run sync --full
 bun run sync "/path/to/RimWorld" \
   --profile ./my.profile.json \
   --mods-config "/path/to/ModsConfig.xml" \
-  --workshop-root "/path/to/workshop/content/294100"
+  --workshop-root "/path/to/workshop"
 ```
 
 同步结束后会输出一段 JSON，告诉你这次是 `"up-to-date"` 还是 `"synced"`、走了 `"unchanged"` / `"incremental"` / `"full"` 哪种模式、哪些 Mod 变动或移除了、有没有重算 XML，以及耗时。遇到旧版数据库结构时，第一次同步会自动重建。
 
-如果只想单独跑某个步骤，原来的 `import:vanilla`、`import:mods`、`clean`、`index:*` 和 `build` 脚本也都保留着。
+命令行和 MCP 工具 `sync_profile` 使用同一套同步流程。运行 `bun run regression:patches` 可以查看当前索引的补丁执行统计。
 
 ### `subcore.profile.json` 格式
 
@@ -103,7 +103,7 @@ bun run sync "/path/to/RimWorld" \
 | 变量名 | 说明 |
 | --- | --- |
 | `SUBCORE_GAME_ROOT` | RimWorld 安装目录（优先级高于上次记住的路径） |
-| `SUBCORE_WORKSHOP_ROOT` | Steam 创意工坊 `294100` 目录（默认会顺着游戏目录自动找） |
+| `SUBCORE_WORKSHOP_ROOT` | 包含 `content/294100` 的 Steam 创意工坊目录（默认会顺着游戏目录自动找） |
 | `SUBCORE_MODS_CONFIG` | `ModsConfig.xml` 路径（仅在传 `--from-game-config` / `fromGameConfig: true` 时生效） |
 | `SUBCORE_PROFILE` | 换用其他 profile JSON 文件（默认 `<仓库根目录>/subcore.profile.json`） |
 | `PORT` | `bun run start:http` 的监听端口（默认 `3000`） |
@@ -160,20 +160,17 @@ bun run start:http
 
 ### 跨层反查引用
 
-- **`find_refs`** — 给一个精确标识符（`defName`、C# 类名或方法名），一次性把原版 Def、原版 C#、Mod XML、反编译后的 Mod C#、XML Patch 和 Harmony 补丁里所有引用它的地方都翻出来。
+- **`find_refs`** — 给一个精确标识符（`defName`、C# 类名或方法名），查询各类型最终生效的 Def、XML 和 C# 源文件中的引用，以及相关的 XML 和 Harmony 补丁。
 
 ### 查 Def
 
-- **`get_def_details`** — 按精确 `defName` 看完整 XML 和覆盖来源链：
-  - `view="merged"`（默认）：只做 `XmlInheritance` 继承展开，不含 Patch。
-  - `view="patched"`：按加载顺序跑完 Patch 和继承后的最终 XML，最接近游戏实际加载结果。
-  - `view="raw"`：源文件里原本写的内容。
-  - `dup="effective"`（默认）只看最终生效的那份；`dup="all"` 可以看同名 Def 在各个 Mod 里的所有定义。
-- **`search_defs`** — 按部分 `defName` 或游戏内 `label` 快速搜 Def；也可以留空 `query`，配合 `defType` / `mod` 列出某个 Mod 定义了哪些 Def。
+- **`get_def_details`** 按精确的 `defName` 返回 Def。默认视图 `view="patched"` 包含补丁和继承生效后的 XML、定义来源文件，以及修改过该 Def 或其父模板的 Mod。补丁移除的 Def 在此视图中查不到。
+- 使用 `view="raw"` 查看作者写的 XML。默认返回加载顺序中最后一份原文，加上 `dup="all"` 可以按顺序查看各个 Mod 的定义。
+- **`search_defs`** 按部分 `defName` 或最终生效的 `label` 搜索，结果包含补丁新增的 Def。使用 `dup="all"` 可搜索各版本的原始名称和标签。留空 `query` 可按 `defType` 或来源 `mod` 列出结果。
 
 ### 查 Patch 和 Harmony
 
-- **`search_patches`** — 反查 XML `PatchOperation`，支持按目标 `defName`、来源 Mod（`packageId`）或操作类（如 `PatchOperationReplace`）过滤。
+- **`search_patches`** — 反查 XML `PatchOperation`，支持按操作选中或新增的 `defName`、来源 Mod（`packageId`）或操作类（如 `PatchOperationReplace`）过滤。
 - **`search_harmony`** — 反查 Harmony 补丁，支持按目标类 `targetType`、目标方法 `targetMethod` 或来源 `mod` 过滤。基于静态解析；运行时动态拼目标的补丁会标成 `dynamic`，需要再去读对应源码。
 
 ### 看 C# 和源码文件
@@ -203,13 +200,13 @@ bun run start:http
    - 单个 Mod 改动时，只重新导入和反编译有变化的 Mod（DLL 哈希没变会复用旧的反编译结果）。
    - `mods`、`csharp_index`、`harmony_patches` 和 `source_fts`（`contentless_delete=1`）按 Mod 增量替换；只是调整加载顺序时不会重算这些表。
    - 只有涉及 XML 的包内容或顺序变了、`LoadFolders.xml` 命中的版本目录变了，或者 `MayRequire` / `MayRequireAnyOf` / `PatchOperationFindMod` 的判断结果变了，才会重跑全局 XML 求值。
-4. **不打断在线读取**：新文件先写到临时目录，SQLite 变更在单个 WAL 事务里一次性提交，正在查库的 MCP 客户端不会中途读到半成品。
+4. **单事务索引提交**：资产原位增量同步，SQLite 变更在单个 WAL 写事务（`BEGIN IMMEDIATE`）里一次性提交，正在查库的只读 MCP 客户端始终读取一致的快照。
 
 ### 贴合 RimWorld 加载规则
 
 1. **加载顺序**：既支持按 `About.xml` 的 `loadAfter` / `loadBefore` / 依赖自动拓扑排序，也支持 `autoOrder: false` 原样照搬玩家顺序。
 2. **先 Patch 后继承**：和 RimWorld 的 `LoadedModManager` 一致，先在原始 Def 树上按顺序跑完 `PatchOperation`，再做 `XmlInheritance` 继承展开。
-3. **覆盖链记录**：每个 Def 都会保留是谁定义的、被谁覆盖了、最终哪一份生效。
+3. 构建 XML 索引时，Subcore 读取每个 Def 文件一次，记录原文并构建补丁使用的 XML 树。补丁与继承完成后，索引按 `(defType, defName)` 保存最终定义，并记录其**来源文件和修改它的 Mod**。
 
 ---
 
@@ -225,7 +222,7 @@ bun test
 # 用当前索引验证 XML Patch 求值回归
 bun run regression:patches
 
-# 扫描整个创意工坊目录下的 Patch XML
+# 设置 SUBCORE_GAME_ROOT 后，扫描游戏、本地 Mod 和 RimWorld 创意工坊的补丁
 bun run regression:patches --workshop
 ```
 

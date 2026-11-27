@@ -1,24 +1,15 @@
 import type { Database } from 'bun:sqlite'
 import type { SqlNamedParams } from '../types'
-import type { PatchOpStatus } from '../utils/patch-evaluator'
+import type { PatchOpRecord } from '../utils/patch-evaluator'
 
 // #region patch_ops
 
-export interface PatchOpInsertRow {
-  modId: number
-  filePath: string
-  seq: number
-  opClass: string
-  xpath: string | null
-  xpathNorm: string | null
-  targetDefs: string[]
-  status: PatchOpStatus
-}
+export type PatchOpInsertRow = Omit<PatchOpRecord, 'loadOrder'>
 
 export function replacePatchOps(db: Database, rows: PatchOpInsertRow[]): void {
   const insert = db.prepare(`
-    INSERT INTO patch_ops (modId, filePath, seq, opClass, xpath, xpathNorm, targetDefs, status)
-    VALUES ($modId, $filePath, $seq, $opClass, $xpath, $xpathNorm, $targetDefs, $status)
+    INSERT INTO patch_ops (modId, filePath, seq, opClass, xpath, targetDefs, status)
+    VALUES ($modId, $filePath, $seq, $opClass, $xpath, $targetDefs, $status)
   `)
 
   db.transaction((all: PatchOpInsertRow[]) => {
@@ -29,7 +20,6 @@ export function replacePatchOps(db: Database, rows: PatchOpInsertRow[]): void {
         $seq: row.seq,
         $opClass: row.opClass,
         $xpath: row.xpath,
-        $xpathNorm: row.xpathNorm,
         $targetDefs: JSON.stringify(row.targetDefs),
         $status: row.status,
       })
@@ -102,73 +92,6 @@ export function countPatchOpsByStatus(db: Database): { status: string; n: number
       'SELECT status, COUNT(*) AS n FROM patch_ops GROUP BY status ORDER BY n DESC',
     )
     .all({})
-}
-
-// #endregion
-
-// #region patched_defs
-
-export interface PatchedDefInsertRow {
-  defName: string
-  defType: string
-  payload: string
-  changedBy: number[]
-}
-
-export function replacePatchedDefs(db: Database, rows: PatchedDefInsertRow[]): void {
-  const insert = db.prepare(`
-    INSERT OR REPLACE INTO patched_defs (defName, defType, payload, changedBy)
-    VALUES ($defName, $defType, $payload, $changedBy)
-  `)
-
-  db.transaction((all: PatchedDefInsertRow[]) => {
-    for (const row of all) {
-      insert.run({
-        $defName: row.defName,
-        $defType: row.defType,
-        $payload: row.payload,
-        $changedBy: JSON.stringify(row.changedBy),
-      })
-    }
-  })(rows)
-}
-
-export interface PatchedDefRow {
-  defName: string
-  defType: string
-  payload: string
-  changedBy: string
-}
-
-/** The patch-evaluated defs (post-patch inheritance view), one row per defType. */
-export function getPatchedDefs(
-  db: Database,
-  defName: string,
-  defType?: string,
-): PatchedDefRow[] {
-  const params: SqlNamedParams = { $name: defName }
-  let typeFilter = ''
-  if (defType) {
-    params.$type = defType
-    typeFilter = ' AND defType = $type'
-  }
-  return db
-    .query<PatchedDefRow, SqlNamedParams>(
-      `SELECT defName, defType, payload, changedBy FROM patched_defs
-       WHERE defName = $name${typeFilter}
-       ORDER BY defType`,
-    )
-    .all(params)
-}
-
-/** modId → packageId map for translating patched_defs.changedBy. */
-export function getPackageIdMap(db: Database): Map<number, string> {
-  const rows = db
-    .query<{ modId: number; packageId: string }, SqlNamedParams>(
-      'SELECT modId, packageId FROM mods',
-    )
-    .all({})
-  return new Map(rows.map(row => [row.modId, row.packageId]))
 }
 
 // #endregion

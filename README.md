@@ -71,12 +71,12 @@ bun run sync --full
 bun run sync "/path/to/RimWorld" \
   --profile ./my.profile.json \
   --mods-config "/path/to/ModsConfig.xml" \
-  --workshop-root "/path/to/workshop/content/294100"
+  --workshop-root "/path/to/workshop"
 ```
 
 `bun run sync` prints a JSON summary reporting `status` (`"up-to-date"` or `"synced"`), `mode` (`"unchanged"`, `"incremental"`, or `"full"`), `changedMods`, `removedMods`, `xmlRebuilt`, and `elapsedMs`. Older SQLite schema versions are rebuilt automatically on the first sync.
 
-Individual stage scripts (`import:vanilla`, `import:mods`, `clean`, `index:mods`, `index:defs`, `index:patches`, `index:csharp`, `index:source`, `build`) remain available for single-stage workflows.
+The CLI and the MCP tool `sync_profile` use the same sync pipeline. To audit patch compatibility in the published index, run `bun run regression:patches`.
 
 ### Profile Format (`subcore.profile.json`)
 
@@ -101,7 +101,7 @@ When generated via `--from-game-config`, Subcore sets `autoOrder: false` to pres
 | Variable                | Purpose                                                                                 |
 | ----------------------- | --------------------------------------------------------------------------------------- |
 | `SUBCORE_GAME_ROOT`     | RimWorld installation directory (overrides the remembered path)                         |
-| `SUBCORE_WORKSHOP_ROOT` | Steam Workshop `294100` folder (auto-discovered beside the game root by default)        |
+| `SUBCORE_WORKSHOP_ROOT` | Steam Workshop root containing `content/294100` (auto-discovered beside the game root by default)        |
 | `SUBCORE_MODS_CONFIG`   | Path to `ModsConfig.xml` (used only with `--from-game-config` / `fromGameConfig: true`) |
 | `SUBCORE_PROFILE`       | Alternate profile JSON path (defaults to `<repo>/subcore.profile.json`)                 |
 | `PORT`                  | Listening port for `bun run start:http` (defaults to `3000`)                            |
@@ -158,20 +158,17 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 
 ### Cross-Layer Reference Tracing
 
-- **`find_refs`** — Exhaustive reference lookup across all layers at once: vanilla Defs and C# source, mod XML, decompiled mod assemblies, XML patches, and Harmony hooks. Takes one exact identifier (`defName`, C# type, or method).
+- **`find_refs`** — Exhaustive reference lookup across all layers at once: vanilla Defs and C# source, mod XML, decompiled mod assemblies, XML patches, and Harmony hooks. Takes one exact identifier (`defName`, C# type, or method). Its Def section lists the surviving definition of each type. Source matches include authored files.
 
 ### Def Inspection & Discovery
 
-- **`get_def_details`** — Full XML and override lineage for one exact `defName`.
-  - `view="merged"` *(default)*: Inheritance-resolved XML without patches.
-  - `view="patched"`: Runtime-evaluated XML after load-order patches and inheritance.
-  - `view="raw"`: Authored XML as written in source.
-  - `dup="effective"` *(default)* returns the load-order winner; `dup="all"` returns every defining mod's version.
-- **`search_defs`** — Fast indexed search by partial `defName` or in-game label (or omit `query` to enumerate defs), with `defType`, `mod`, and `dup` filters.
+- **`get_def_details`** returns the surviving Def for an exact `defName`. The default `view="patched"` includes the final XML, its source file and the mods that patched the Def or its selected parent templates. A Def removed by a patch has no final entry.
+- Use `view="raw"` for the authored XML. Add `dup="all"` to inspect every defining mod in load order. The default raw result is the last authored version.
+- **`search_defs`** searches surviving Defs by partial `defName` or final label, including Defs created by patches. Use `dup="all"` to search authored names and labels. Omit `query` to list results by `defType` or source `mod`.
 
 ### Patch & Hook Reverse-Lookup
 
-- **`search_patches`** — Reverse lookup of XML `PatchOperation` rules by target `defName`, patching mod (`packageId`), or operation class (e.g. `PatchOperationReplace`).
+- **`search_patches`** — Reverse lookup of XML `PatchOperation` rules by selected or newly created `defName`, patching mod (`packageId`), or operation class (e.g. `PatchOperationReplace`).
 - **`search_harmony`** — Reverse lookup of Harmony patches by `targetType`, `targetMethod`, or patching `mod`. Static analysis of mod C# and decompiled assemblies; runtime-resolved targets are marked `dynamic`.
 
 ### C# & Source Navigation
@@ -198,16 +195,16 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 1. **Two-level input fingerprinting**: Sync hashes the game version, ordered development profile, metadata, and content directories (`About/`, `Defs/`, `Patches/`, `Source/`, `Assemblies/`, `Languages/`, `LoadFolders.xml` — skipping heavy binary assets like `Textures/` and `Sounds/`).
 2. **Windows NTFS USN fast path**: On Windows, when an accessible NTFS change journal is available, unchanged syncs verify in tens of milliseconds across separate CLI/MCP runs; if the journal is unavailable or its cursor rolled over, sync falls back automatically to a content scan.
 3. **Three-tier incremental updates**:
-   - Per-mod asset staging and DLL-hash-cached decompilation.
+   - Per-mod in-place asset sync and DLL-hash-cached decompilation.
    - Per-mod SQLite updates for `mods`, `csharp_index`, `harmony_patches`, and `source_fts` (`contentless_delete=1`). Pure load-order reordering preserves unchanged C#/Harmony/FTS rows.
    - Globally accurate XML evaluation (`defs` + `patches`) runs only when XML-contributing packages change content or order, a `LoadFolders.xml` selection switches, or a tracked `MayRequire` / `MayRequireAnyOf` / `PatchOperationFindMod` predicate changes outcome.
-4. **Live-reader safe publishing**: Changed files are staged and SQLite updates are committed in a single WAL transaction so connected read-only MCP clients continue querying without interruption.
+4. **Transactional SQLite index updates**: All SQLite updates are committed atomically in a single WAL transaction (`BEGIN IMMEDIATE`) so connected read-only MCP clients continue querying consistent snapshots.
 
 ### RimWorld Pipeline Fidelity
 
 1. **Load-Order Accurate**: Supports topological sorting from `About.xml` rules (`autoOrder: true`) or exact player order (`autoOrder: false`).
 2. **Patch Before Inheritance**: Faithful to RimWorld's `LoadedModManager`, XML `PatchOperation` rules run on the raw unified Def tree before `XmlInheritance` resolves abstract parents and templates.
-3. **Lineage Tracking**: Every Def records its provenance (`defined by ... -> overridden by ... -> effective: ...`).
+3. During XML indexing, sync reads each Def file once to record the authored versions and assemble the patch tree. After patches and inheritance, each surviving `(defType, defName)` records its **source file and patching mods**.
 
 ---
 
@@ -223,7 +220,7 @@ bun test
 # Validate XML patch evaluation against the current index
 bun run regression:patches
 
-# Scan all patch XML files in the Steam Workshop folder
+# Scan patches in the game, local mods and RimWorld Workshop (set SUBCORE_GAME_ROOT)
 bun run regression:patches --workshop
 ```
 

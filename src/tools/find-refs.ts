@@ -8,7 +8,6 @@ import { findFilesContaining } from '../repositories/source-fts-repo'
 import { getDefDetailsRows } from '../repositories/defs-repo'
 import { searchPatchOps } from '../repositories/patches-repo'
 import { searchHarmonyPatches, type HarmonySearchRow } from '../repositories/harmony-repo'
-import { parseJsonArray } from '../utils/json'
 
 /** Per-group display cap; the rest collapses into a search_source hint. */
 const MAX_HITS_PER_GROUP = 10
@@ -303,42 +302,17 @@ function groupScope(group: string): string {
 
 // #endregion
 
-// #region quadrant 2: def definitions (exact defName, every defining mod)
+// #region quadrant 2: surviving definitions by exact defName
 
 function queryDefs(db: Database, name: string): FindRefsStructured['defs'] {
-  const rows = getDefDetailsRows(db, name, undefined, { dup: 'all' })
-  const maxLoad = new Map<string, number>()
-  for (const row of rows) {
-    maxLoad.set(row.defType, Math.max(maxLoad.get(row.defType) ?? row.loadOrder, row.loadOrder))
-  }
-  return rows.map(row => ({
-    defType: row.defType,
-    packageId: row.packageId,
-    loadOrder: row.loadOrder,
-    filePath: row.filePath,
-    effective: row.loadOrder === maxLoad.get(row.defType),
+  return getDefDetailsRows(db, name).map(({ defType, packageId, loadOrder, filePath }) => ({
+    defType, packageId, loadOrder, filePath, effective: true,
   }))
 }
 
 function renderDefs(defs: FindRefsStructured['defs']): string {
-  const byType = new Map<string, FindRefsStructured['defs']>()
-  for (const def of defs) {
-    const list = byType.get(def.defType)
-    if (list) list.push(def)
-    else byType.set(def.defType, [def])
-  }
-
-  const lines: string[] = ['Def definitions:']
-  for (const [defType, versions] of byType) {
-    const chain = versions.map(v => v.packageId).join(' → ')
-    const effective = versions.find(v => v.effective)
-    lines.push(
-      versions.length > 1
-        ? `  ${defType} — defined by ${chain}, effective: ${effective?.packageId}`
-        : `  ${defType} — defined by ${chain} (effective)`,
-    )
-  }
-  return lines.join('\n')
+  const lines = defs.map(def => '  [' + def.defType + '] ' + def.packageId + ' — ' + def.filePath)
+  return ['Def definitions:', ...lines].join('\n')
 }
 
 // #endregion
@@ -352,7 +326,7 @@ function queryPatches(db: Database, name: string): FindRefsStructured['patches']
     seq: row.seq,
     opClass: row.opClass,
     xpath: row.xpath,
-    targetDefs: parseJsonArray(row.targetDefs, String),
+    targetDefs: JSON.parse(row.targetDefs) as string[],
     status: row.status,
   }))
 }

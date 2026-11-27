@@ -4,7 +4,7 @@
 //
 //   bun run regression:patches
 //     Reports status distribution over the evaluated patch_ops table in
-//     dist/index.db (run after `bun run build` / `bun run index:patches`).
+//     dist/index.db (run after `bun run sync`).
 //
 //   bun run regression:patches --workshop
 //     Statically scans EVERY patch XML on this machine (game Data/*/Patches +
@@ -15,8 +15,10 @@
 
 import { Database } from 'bun:sqlite'
 import { Glob } from 'bun'
+import { existsSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import { gameRootFromEnv, indexDbPath, workshopRootFromEnv } from '../utils/env'
+import { inferWorkshopRoot } from '../utils/mod-discovery'
 import { countPatchOpsByStatus } from '../repositories/patches-repo'
 import { PatchEvaluator } from '../utils/patch-evaluator'
 
@@ -30,7 +32,6 @@ if (process.argv.includes('--workshop')) {
 
 async function reportWorkshopCorpus(): Promise<void> {
   const gameRoot = gameRootFromEnv()
-  const workshopRoot = workshopRootFromEnv()
   if (!gameRoot) {
     console.error('SUBCORE_GAME_ROOT is not set (required for --workshop).')
     process.exit(1)
@@ -40,7 +41,11 @@ async function reportWorkshopCorpus(): Promise<void> {
     { dir: join(gameRoot, 'Data'), label: 'vanilla' },
     { dir: join(gameRoot, 'Mods'), label: 'local mods' },
   ]
-  if (workshopRoot) roots.push({ dir: workshopRoot, label: 'workshop' })
+  const workshopRoot = workshopRootFromEnv() ?? inferWorkshopRoot(gameRoot)
+  if (workshopRoot) {
+    const rimworldMods = join(workshopRoot, 'content', '294100')
+    if (existsSync(rimworldMods)) roots.push({ dir: rimworldMods, label: 'workshop' })
+  }
 
   const evaluator = new PatchEvaluator({ activeModNames: new Set() })
   try {
@@ -111,7 +116,7 @@ function reportIndexedCorpus(): void {
     const total = byStatus.reduce((sum, row) => sum + row.n, 0)
 
     if (total === 0) {
-      console.log('patch_ops is empty — run "bun run index:patches" (or "bun run build") first.')
+      console.log('patch_ops is empty — run "bun run sync" to evaluate the active profile.')
       return
     }
 

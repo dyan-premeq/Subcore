@@ -10,7 +10,6 @@ import {
   normalizePackageId,
   packageIdNoSuffix,
   parseVersionTuple,
-  compareTuples,
 } from './mod-discovery'
 
 export interface ResolveProfileOrderOptions {

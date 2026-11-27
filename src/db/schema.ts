@@ -1,4 +1,4 @@
-// Single source of truth for index.db DDL (schema v7).
+// Single source of truth for index.db DDL.
 //
 // All CREATE TABLE statements live here — scripts and repositories must not
 // define tables inline. JSON columns are TEXT parsed in the application
@@ -6,7 +6,7 @@
 
 import type { Database } from 'bun:sqlite'
 
-export const SCHEMA_VERSION = 7
+export const SCHEMA_VERSION = 8
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -31,9 +31,7 @@ CREATE TABLE IF NOT EXISTS defs (
   loadOrder  INTEGER NOT NULL,
   label      TEXT,
   filePath   TEXT,
-  mayRequire TEXT,
-  rawPayload    JSON,
-  mergedPayload JSON,
+  rawPayload JSON NOT NULL,
   PRIMARY KEY (defName, defType, modId)
 );
 
@@ -49,22 +47,6 @@ CREATE TABLE IF NOT EXISTS csharp_index (
 
 CREATE INDEX IF NOT EXISTS idx_csharp_mod ON csharp_index(modId);
 
--- @Name inheritance registry: one row per (name, mod) registration,
--- mirroring the game's XmlInheritance.nodesByName (a name can be registered
--- by many mods; the resolver rejects same-mod duplicates upstream).
-
-CREATE TABLE IF NOT EXISTS def_names (
-  name      TEXT,
-  modId     INTEGER,
-  loadOrder INTEGER,
-  defType   TEXT,
-  defName   TEXT,
-  PRIMARY KEY (name, modId)
-);
-
--- Tables below belong to later milestones (M3/M4); created up front so the
--- schema is written once and stays stable.
-
 CREATE TABLE IF NOT EXISTS patch_ops (
   patchId   INTEGER PRIMARY KEY,
   modId     INTEGER,
@@ -72,18 +54,23 @@ CREATE TABLE IF NOT EXISTS patch_ops (
   seq       INTEGER,
   opClass   TEXT,
   xpath     TEXT,
-  xpathNorm TEXT,
   targetDefs TEXT,
   status    TEXT
 );
 
-CREATE TABLE IF NOT EXISTS patched_defs (
-  defName   TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS final_defs (
   defType   TEXT NOT NULL,
-  payload   JSON,
-  changedBy TEXT,
-  PRIMARY KEY (defName, defType)
+  defName   TEXT NOT NULL,
+  modId     INTEGER NOT NULL REFERENCES mods(modId),
+  loadOrder INTEGER NOT NULL,
+  filePath  TEXT NOT NULL,
+  label     TEXT,
+  payload   JSON NOT NULL,
+  changedBy TEXT NOT NULL,
+  PRIMARY KEY (defType, defName)
 );
+
+CREATE INDEX IF NOT EXISTS idx_final_defs_by_name ON final_defs (defName);
 
 CREATE TABLE IF NOT EXISTS harmony_patches (
   patchId      INTEGER PRIMARY KEY,

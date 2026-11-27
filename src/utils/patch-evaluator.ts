@@ -7,8 +7,8 @@ import {
   XmlTreeNode,
 } from 'libxml2-wasm'
 import { readFile } from 'node:fs/promises'
-import { compareStrings } from './compare'
 import type { AssetFileRef } from './asset-scan'
+import { isMayRequireSatisfied } from './def-resolver'
 
 // #region Public interface
 
@@ -19,39 +19,18 @@ export type PatchOpStatus =
   | 'skipped' // inside a Sequence after an earlier failure (never ran)
   | 'error' // xpath evaluation / malformed operation threw
   | 'unsupported-custom' // custom C# PatchOperation subclass
-  | 'not-evaluated' // metadata-only run (--skip-patches)
+  | 'not-evaluated' // static compatibility audit
 
-/** One row of the patch_ops table (minus the autoincrement patchId). */
-export interface PatchOpRecord {
-  modId: number
-  filePath: string
+/** An operation in application order, with its patch file and owning mod. */
+export interface PatchOpRecord extends NodeOrigin {
   /** document-order index across all operations, nesting flattened DFS */
   seq: number
   /** normalized lowercase op class, e.g. 'patchoperationadd' */
   opClass: string
   xpath: string | null
-  xpathNorm: string | null
-  /** defNames of the defs this op selected (backfilled for reverse lookup) */
+  /** defNames of the defs this op selected or introduced (backfilled for reverse lookup) */
   targetDefs: string[]
   status: PatchOpStatus
-}
-
-/** All defs of one origin, serialized as one `<Defs>` document. */
-export interface PatchedDefGroup {
-  modId: number
-  loadOrder: number
-  filePath: string
-  xml: string
-  defNames: string[]
-}
-
-export interface PatchEvaluationResult {
-  /** in application order (mod loadOrder × file order × document order) */
-  opRecords: PatchOpRecord[]
-  defGroups: PatchedDefGroup[]
-  /** defName → modIds whose patches modified it */
-  changedBy: Map<string, number[]>
-  stats: Record<PatchOpStatus, number>
 }
 
 export interface PatchEvaluatorOptions {
@@ -60,17 +39,13 @@ export interface PatchEvaluatorOptions {
    * (game: ModLister.HasActiveModWithName — exact, case-sensitive).
    */
   activeModNames: ReadonlySet<string>
+  /** Normalized (lowercase, no-suffix) active packageIds for ListFromXml MayRequire filtering; omit in static metadata scans. */
+  activePackageIds?: ReadonlySet<string>
   onFindMod?: (names: string[]) => void
+  onMayRequire?: (mayRequire?: string, mayRequireAnyOf?: string) => void
 }
 
 // #endregion
-
-/**
- * Load order marker for defs introduced by patches: DefDatabase.AddDef runs
- * patch-added defs after every mod definition, so they override all of them.
- * The JSON pipeline sorts groups by loadOrder, last write wins.
- */
-export const PATCH_DEF_LOAD_ORDER = 2147483647
 
 interface NodeOrigin {
   modId: number
@@ -101,11 +76,9 @@ export class PatchEvaluator {
    * removed or replaced MUST go through `releaseIfTopLevelDef` before calling
    * `.remove()` so freed WASM addresses cannot alias new nodes.
    */
-  private readonly nodeSource = new Map<number, NodeOrigin>()
-  /** top-level def pointer → modIds whose patches selected it for modification */
+  private readonly nodeSource = new Map<number, NodeOrigin & { patchAdded: boolean }>()
+  /** Direct changes to each surviving top-level element. Inheritance is resolved later. */
   private readonly changedDefs = new Map<number, Set<number>>()
-  /** @Name → top-level def pointers registered under that name (inheritance edges) */
-  private readonly nodesByName = new Map<string, number[]>()
 
   readonly opRecords: PatchOpRecord[] = []
 
@@ -127,7 +100,6 @@ export class PatchEvaluator {
   dispose(): void {
     this.nodeSource.clear()
     this.changedDefs.clear()
-    this.nodesByName.clear()
     this.doc.dispose()
   }
 
@@ -138,33 +110,28 @@ export class PatchEvaluator {
   // #region Tree building (game: CombineIntoUnifiedXML)
 
   /**
-   * Mounts every def of `files` into the unified tree, sorted by
-   * (loadOrder, filePath) — the order the game combines XML assets.
+   * Mounts files in profile and load-folder enumeration order. The raw index
+   * consumes the same file contents before patches run.
    * Unreadable/unparseable files are warned about and skipped (game:
    * LoadableXmlAsset with xmlDoc == null).
    */
-  async buildTree(files: AssetFileRef[]): Promise<void> {
-    const sorted = [...files].sort(
-      (a, b) => a.loadOrder - b.loadOrder || compareStrings(a.filePath, b.filePath),
-    )
-    const origin = (ref: AssetFileRef): NodeOrigin => ({
-      modId: ref.modId,
-      loadOrder: ref.loadOrder,
-      filePath: ref.filePath,
-    })
-    for (const ref of sorted) {
-      const fileDoc = await this.parseXmlDoc(ref, 'Defs')
-      if (!fileDoc) continue
+  async buildTree(
+    files: AssetFileRef[],
+    onFile?: (ref: AssetFileRef, xml: string) => void,
+  ): Promise<void> {
+    for (const ref of files) {
+      const parsed = await this.parseXmlDoc(ref, 'Defs')
+      if (!parsed) continue
       try {
-        for (const child of childElements(fileDoc.root)) {
+        onFile?.(ref, parsed.xml)
+        const { modId, loadOrder, filePath } = ref
+        const source = { modId, loadOrder, filePath, patchAdded: false }
+        for (const child of childElements(parsed.doc.root)) {
           const imported = copyElementInto(child, name => this.defsRoot.addElement(name))
-          const ptr = nodePtr(imported)
-          this.nodeSource.set(ptr, origin(ref))
-          const name = imported.attr('Name')?.value
-          if (name) this.addNameIndex(name, ptr)
+          this.nodeSource.set(nodePtr(imported), source)
         }
       } finally {
-        fileDoc.dispose()
+        parsed.doc.dispose()
       }
     }
   }
@@ -178,13 +145,12 @@ export class PatchEvaluator {
    * × document order (`<Patch>` roots, `<Operation>` children only).
    */
   async applyPatches(files: AssetFileRef[]): Promise<void> {
-    const sorted = [...files].sort(
-      (a, b) => a.loadOrder - b.loadOrder || compareStrings(a.filePath, b.filePath),
-    )
-    for (const ref of sorted) {
-      const fileDoc = await this.parseXmlDoc(ref, 'Patch')
-      if (!fileDoc) continue
+    for (const ref of files) {
+      const parsed = await this.parseXmlDoc(ref, 'Patch')
+      if (!parsed) continue
+      const fileDoc = parsed.doc
       try {
+        if (this.options.onMayRequire) this.collectListMayRequires(fileDoc.root)
         for (const opEl of childElements(fileDoc.root)) {
           if (opEl.name !== 'Operation') {
             console.warn(
@@ -192,7 +158,7 @@ export class PatchEvaluator {
             )
             continue
           }
-          this.applyOperation(opEl, ref.modId, ref.filePath)
+          this.applyOperation(opEl, ref)
         }
       } finally {
         fileDoc.dispose()
@@ -202,16 +168,13 @@ export class PatchEvaluator {
 
   /**
    * Parses patch files and records operation metadata without applying
-   * anything (--skip-patches): search_patches stays usable, patched_defs
-   * stays empty.
+   * anything, for the regression:patches --workshop compatibility audit.
    */
   async collectPatchMetadata(files: AssetFileRef[]): Promise<void> {
-    const sorted = [...files].sort(
-      (a, b) => a.loadOrder - b.loadOrder || compareStrings(a.filePath, b.filePath),
-    )
-    for (const ref of sorted) {
-      const fileDoc = await this.parseXmlDoc(ref, 'Patch')
-      if (!fileDoc) continue
+    for (const ref of files) {
+      const parsed = await this.parseXmlDoc(ref, 'Patch')
+      if (!parsed) continue
+      const fileDoc = parsed.doc
       try {
         for (const opEl of childElements(fileDoc.root)) {
           if (opEl.name !== 'Operation') continue
@@ -228,11 +191,11 @@ export class PatchEvaluator {
     const opClass = normalizeOpClass(opEl.attr('Class')?.value ?? null)
     this.opRecords.push({
       modId: ref.modId,
+      loadOrder: ref.loadOrder,
       filePath: ref.filePath,
       seq: this.seq++,
       opClass,
       xpath,
-      xpathNorm: xpath !== null ? normalizeXpath(xpath) : null,
       targetDefs: [],
       // statically decidable: a custom C# class can never be applied
       status: isKnownOpClass(opClass) ? 'not-evaluated' : 'unsupported-custom',
@@ -249,7 +212,28 @@ export class PatchEvaluator {
       if (branch && branch.attr('Class')) visit(branch)
     }
     const operations = childElement(opEl, 'operations')
-    if (operations) for (const li of childElements(operations)) visit(li)
+    if (operations) for (const li of childElements(operations)) if (this.isListItemActive(li)) visit(li)
+  }
+
+  private isListItemActive(li: XmlElement): boolean {
+    const all = li.attr('MayRequire')?.value
+    const any = li.attr('MayRequireAnyOf')?.value
+    if (all !== undefined || any !== undefined) {
+      this.options.onMayRequire?.(all, any)
+    }
+    if (!this.options.activePackageIds) return true
+    return isMayRequireSatisfied(all, any, this.options.activePackageIds)
+  }
+
+  private collectListMayRequires(el: XmlElement): void {
+    if (el.name === 'operations' || el.name === 'mods') {
+      for (const li of childElements(el)) {
+        const all = li.attr('MayRequire')?.value
+        const any = li.attr('MayRequireAnyOf')?.value
+        if (all !== undefined || any !== undefined) this.options.onMayRequire!(all, any)
+      }
+    }
+    for (const child of childElements(el)) this.collectListMayRequires(child)
   }
 
   // #endregion
@@ -262,17 +246,17 @@ export class PatchEvaluator {
    */
   private applyOperation(
     opEl: XmlElement,
-    modId: number,
-    filePath: string,
+    origin: NodeOrigin,
     skipped = false,
   ): boolean {
+    const { modId, filePath, loadOrder } = origin
     const record: PatchOpRecord = {
       modId,
       filePath,
+      loadOrder,
       seq: this.seq++,
       opClass: normalizeOpClass(opEl.attr('Class')?.value ?? null),
       xpath: null,
-      xpathNorm: null,
       targetDefs: [],
       status: 'applied',
     }
@@ -282,8 +266,7 @@ export class PatchEvaluator {
       // a Sequence stops at its first failure: the rest never runs
       record.status = 'skipped'
       record.xpath = childText(opEl, 'xpath')
-      record.xpathNorm = record.xpath !== null ? normalizeXpath(record.xpath) : null
-      this.walkNestedOperations(opEl, nested => this.applyOperation(nested, modId, filePath, true))
+      this.walkNestedOperations(opEl, nested => this.applyOperation(nested, origin, true))
       return false
     }
 
@@ -371,6 +354,7 @@ export class PatchEvaluator {
 
     const children = meaningfulChildren(value)
     for (const target of targets) {
+      if (children.length) this.markChanged(target, record.modId)
       const imported: XmlElement[] = []
       if (prepend) {
         // game: reverse ChildNodes, PrependChild each — equivalent to
@@ -422,7 +406,9 @@ export class PatchEvaluator {
 
     const children = meaningfulChildren(value)
     for (const target of targets) {
-      if (!target.parent) continue
+      const parent = target.parent
+      if (!parent) continue
+      if (children.length) this.markChanged(parent, record.modId)
       const imported: XmlElement[] = []
       if (append) {
         // game: parentNode.InsertAfter(..., xmlNode) — refChild stays the
@@ -462,6 +448,7 @@ export class PatchEvaluator {
     const children = meaningfulChildren(value)
     for (const target of filterOutDescendants(rawTargets)) {
       if (!target.parent) continue
+      this.markChanged(target.parent, record.modId)
       const imported: XmlElement[] = []
       for (const child of children) {
         const created = cloneTreeNode(child, {
@@ -484,6 +471,7 @@ export class PatchEvaluator {
     if (!rawTargets) return false
     for (const target of filterOutDescendants(rawTargets)) {
       if (!target.parent) continue
+      this.markChanged(target.parent, record.modId)
       this.releaseIfTopLevelDef(target)
       target.remove()
     }
@@ -502,17 +490,17 @@ export class PatchEvaluator {
     const children = meaningfulChildren(value)
     for (const target of targets) {
       // game: xmlNode["modExtensions"] — first direct child by that name
-      const container = childElement(target, 'modExtensions') ?? target.addElement('modExtensions')
-      const imported: XmlElement[] = []
+      const existing = childElement(target, 'modExtensions')
+      const container = existing ?? target.addElement('modExtensions')
+      if (!existing) this.claimPatchAddedDefs([container], record)
+      if (!existing || children.length) this.markChanged(container, record.modId)
       for (const child of children) {
-        const created = cloneTreeNode(child, {
+        cloneTreeNode(child, {
           element: n => container.addElement(n),
           text: t => container.addText(t),
           cdata: c => container.addCData(c),
         })
-        if (created instanceof XmlElement) imported.push(created)
       }
-      this.claimPatchAddedDefs(imported, record)
     }
     return true
   }
@@ -536,34 +524,16 @@ export class PatchEvaluator {
 
     let result = false
     for (const target of targets) {
-      const isTopDef = target.parent?.isSameNode(this.defsRoot) ?? false
-      const oldName = isTopDef && attribute === 'Name' ? target.attr('Name')?.value ?? null : null
-      if (kind === 'set') {
-        const nextVal = childText(opEl, 'value') ?? ''
-        target.setAttr(attribute, nextVal)
-        if (isTopDef && attribute === 'Name') {
-          this.updateNameIndex(nodePtr(target), oldName, nextVal || null)
-        }
-        result = true
-      } else if (kind === 'add') {
-        if (!target.attr(attribute)) {
-          const nextVal = childText(opEl, 'value') ?? ''
-          target.setAttr(attribute, nextVal)
-          if (isTopDef && attribute === 'Name' && nextVal) {
-            this.updateNameIndex(nodePtr(target), null, nextVal)
-          }
-          result = true
-        }
+      const existing = target.attr(attribute)
+      if (kind === 'remove') {
+        if (!existing) continue
+        existing.remove()
       } else {
-        const existing = target.attr(attribute)
-        if (existing) {
-          existing.remove()
-          if (isTopDef && attribute === 'Name') {
-            this.updateNameIndex(nodePtr(target), oldName, null)
-          }
-          result = true
-        }
+        if (kind === 'add' && existing) continue
+        target.setAttr(attribute, childText(opEl, 'value') ?? '')
       }
+      this.markChanged(target, record.modId)
+      result = true
     }
     if (!result) record.status = 'failed'
     return result
@@ -594,9 +564,8 @@ export class PatchEvaluator {
           cdata: c => renamed.addCData(c),
         })
       }
+      this.markChanged(target, record.modId)
       const newPtr = nodePtr(renamed)
-      const source = this.nodeSource.get(oldPtr)
-      if (source) this.nodeSource.set(newPtr, source)
       const changed = this.changedDefs.get(oldPtr)
       if (changed) this.changedDefs.set(newPtr, new Set(changed))
       this.releaseIfTopLevelDef(target)
@@ -614,13 +583,13 @@ export class PatchEvaluator {
     const operations = childElement(opEl, 'operations')
     if (!operations) return true
 
-    const list = childElements(operations)
+    const list = childElements(operations).filter(li => this.isListItemActive(li))
     for (let i = 0; i < list.length; i++) {
-      if (this.applyOperation(list[i]!, record.modId, record.filePath)) continue
+      if (this.applyOperation(list[i]!, record)) continue
       // first failure stops the sequence; remaining ops are recorded as
       // skipped but never applied (game: lastFailedOperation semantics)
       for (let j = i + 1; j < list.length; j++) {
-        this.applyOperation(list[j]!, record.modId, record.filePath, true)
+        this.applyOperation(list[j]!, record, true)
       }
       return false
     }
@@ -638,10 +607,10 @@ export class PatchEvaluator {
     const hit = this.selectFirst(record, opEl)
 
     if (hit) {
-      if (match) return this.applyOperation(match, record.modId, record.filePath)
+      if (match) return this.applyOperation(match, record)
       return nomatch !== null
     }
-    if (nomatch) return this.applyOperation(nomatch, record.modId, record.filePath)
+    if (nomatch) return this.applyOperation(nomatch, record)
     return match !== null
   }
 
@@ -654,6 +623,7 @@ export class PatchEvaluator {
     const names: string[] = []
     if (modsEl) {
       for (const li of childElements(modsEl)) {
+        if (!this.isListItemActive(li)) continue
         const name = li.content.trim()
         if (name) names.push(name)
       }
@@ -663,10 +633,10 @@ export class PatchEvaluator {
 
     this.options.onFindMod?.(names)
     if (names.some(name => this.options.activeModNames.has(name))) {
-      if (match) return this.applyOperation(match, record.modId, record.filePath)
+      if (match) return this.applyOperation(match, record)
       return true
     }
-    if (nomatch) return this.applyOperation(nomatch, record.modId, record.filePath)
+    if (nomatch) return this.applyOperation(nomatch, record)
     return true
   }
 
@@ -696,7 +666,7 @@ export class PatchEvaluator {
 
   /**
    * Evaluates the op's xpath against the `/` document node. Returns matching
-   * nodes matching `guard` with targetDefs backfilled and changedDefs marked,
+   * nodes matching `guard` with targetDefs backfilled,
    * or null on no-match / error.
    */
   private selectAndRecord<T extends XmlNode>(
@@ -711,7 +681,6 @@ export class PatchEvaluator {
       return null
     }
     record.xpath = xpath
-    record.xpathNorm = normalizeXpath(xpath)
 
     let nodes: XmlNode[]
     try {
@@ -729,19 +698,7 @@ export class PatchEvaluator {
 
     for (const node of matched) {
       const def = this.defAncestorOf(node)
-      if (!def) continue
-      // concrete defs are identified by defName, abstract templates by @Name
-      const defName = directChildText(def, 'defName') ?? def.attr('Name')?.value ?? null
-      if (!defName) continue
-      if (!record.targetDefs.includes(defName)) record.targetDefs.push(defName)
-
-      const defPtr = nodePtr(def)
-      let changed = this.changedDefs.get(defPtr)
-      if (!changed) {
-        changed = new Set()
-        this.changedDefs.set(defPtr, changed)
-      }
-      changed.add(record.modId)
+      if (def) this.recordTarget(def, record)
     }
     return matched
   }
@@ -758,7 +715,6 @@ export class PatchEvaluator {
       return false
     }
     record.xpath = xpath
-    record.xpathNorm = normalizeXpath(xpath)
     return this.docNode.get(xpath) !== null
   }
 
@@ -776,55 +732,36 @@ export class PatchEvaluator {
     return null
   }
 
-  /**
-   * Nodes a patch placed directly under the unified <Defs> are patch-added
-   * defs: they get the patch's origin and override everything.
-   */
+  private recordTarget(def: XmlElement, record: PatchOpRecord): void {
+    const name = directChildText(def, 'defName') ?? def.attr('Name')?.value
+    if (name && !record.targetDefs.includes(name)) record.targetDefs.push(name)
+  }
+
+  private markChanged(node: XmlNode, modId: number): void {
+    const def = this.defAncestorOf(node)
+    if (!def) return
+    const ptr = nodePtr(def)
+    const mods = this.changedDefs.get(ptr) ?? new Set<number>()
+    mods.add(modId)
+    this.changedDefs.set(ptr, mods)
+  }
+
   private claimPatchAddedDefs(imported: XmlElement[], record: PatchOpRecord): void {
+    const { modId, loadOrder, filePath } = record
     for (const node of imported) {
-      if (!(node.parent?.isSameNode(this.defsRoot))) continue
-      const ptr = nodePtr(node)
-      if (!this.nodeSource.has(ptr)) {
-        this.nodeSource.set(ptr, {
-          filePath: record.filePath,
-          modId: record.modId,
-          loadOrder: PATCH_DEF_LOAD_ORDER,
-        })
-      }
-      const name = node.attr('Name')?.value
-      if (name) this.addNameIndex(name, ptr)
+      if (!node.parent?.isSameNode(this.defsRoot)) continue
+      this.nodeSource.set(nodePtr(node), { modId, loadOrder, filePath, patchAdded: true })
+      this.markChanged(node, modId)
+      this.recordTarget(node, record)
     }
   }
 
-  /** Must run BEFORE `target.remove()` so freed pointers never stay indexed. */
+  /** Must run BEFORE target.remove() so freed pointers never stay indexed. */
   private releaseIfTopLevelDef(target: XmlTreeNode): void {
-    if (!(target instanceof XmlElement)) return
-    if (!target.parent?.isSameNode(this.defsRoot)) return
+    if (!(target instanceof XmlElement) || !target.parent?.isSameNode(this.defsRoot)) return
     const ptr = nodePtr(target)
     this.nodeSource.delete(ptr)
     this.changedDefs.delete(ptr)
-    const name = target.attr('Name')?.value
-    if (name) this.removeNameIndex(name, ptr)
-  }
-
-  private addNameIndex(name: string, ptr: number): void {
-    const list = this.nodesByName.get(name) ?? []
-    if (!list.includes(ptr)) list.push(ptr)
-    this.nodesByName.set(name, list)
-  }
-
-  private removeNameIndex(name: string, ptr: number): void {
-    const list = this.nodesByName.get(name)
-    if (!list) return
-    const next = list.filter(item => item !== ptr)
-    if (next.length === 0) this.nodesByName.delete(name)
-    else this.nodesByName.set(name, next)
-  }
-
-  private updateNameIndex(ptr: number, oldName: string | null, newName: string | null): void {
-    if (oldName === newName) return
-    if (oldName) this.removeNameIndex(oldName, ptr)
-    if (newName) this.addNameIndex(newName, ptr)
   }
 
   private requiredValue(opEl: XmlElement, record: PatchOpRecord): XmlElement {
@@ -836,7 +773,7 @@ export class PatchEvaluator {
     return value
   }
 
-  private async parseXmlDoc(ref: AssetFileRef, expectedRoot: string): Promise<XmlDocument | null> {
+  private async parseXmlDoc(ref: AssetFileRef, expectedRoot: string) {
     let text: string
     try {
       text = await readFile(ref.absPath, 'utf8')
@@ -859,7 +796,7 @@ export class PatchEvaluator {
         doc.dispose()
         return null
       }
-      return doc
+      return { doc, xml: text }
     } catch (error) {
       doc.dispose()
       console.warn(`[patch-evaluator] XML parse failed for ${ref.filePath}: ${error}`)
@@ -871,98 +808,14 @@ export class PatchEvaluator {
 
   // #region Serialization (pipeline boundary to the JSON layer)
 
-  serialize(): { defGroups: PatchedDefGroup[]; changedBy: Map<string, number[]> } {
-    this.propagateChangedThroughInheritance()
-
-    const groups = new Map<string, PatchedDefGroup & { xmlParts: string[] }>()
-    const changedBy = new Map<string, number[]>()
-
-    for (const def of childElements(this.defsRoot)) {
-      // every node under defsRoot carries a source: set in buildTree,
-      // claimPatchAddedDefs, or carried over by opSetName
-      const ptr = nodePtr(def)
-      const source = this.nodeSource.get(ptr)!
-      const key = `${source.loadOrder}|${source.modId}|${source.filePath}`
-      let group = groups.get(key)
-      if (!group) {
-        group = {
-          modId: source.modId,
-          loadOrder: source.loadOrder,
-          filePath: source.filePath,
-          xml: '',
-          defNames: [],
-          xmlParts: [],
-        }
-        groups.set(key, group)
-      }
-      group.xmlParts.push(def.toString({ format: false }))
-
-      const defName = directChildText(def, 'defName') ?? def.attr('Name')?.value ?? null
-      if (!defName) continue
-      group.defNames.push(defName)
-
-      const changed = this.changedDefs.get(ptr)
-      if (changed && changed.size > 0) {
-        const modIds = changedBy.get(defName) ?? []
-        for (const modId of changed) {
-          if (!modIds.includes(modId)) modIds.push(modId)
-        }
-        changedBy.set(defName, modIds)
-      }
-    }
-
-    // group insertion order = tree order = (loadOrder, filePath, doc order);
-    // the JSON pipeline relies on exactly this ordering
-    const defGroups: PatchedDefGroup[] = []
-    for (const group of groups.values()) {
-      defGroups.push({
-        modId: group.modId,
-        loadOrder: group.loadOrder,
-        filePath: group.filePath,
-        defNames: group.defNames,
-        xml: `<Defs>${group.xmlParts.join('')}</Defs>`,
-      })
-    }
-
-    return { defGroups, changedBy }
-  }
-
-  /**
-   * A patch on an abstract template flows into every inheriting def (patch
-   * runs BEFORE inheritance resolution): propagate changers down the
-   * @ParentName edges until a fixpoint, respecting GetBestParentFor's
-   * loadOrder <= child constraint.
-   */
-  private propagateChangedThroughInheritance(): void {
-    const defs = childElements(this.defsRoot)
-    let changedAny = true
-    while (changedAny) {
-      changedAny = false
-      for (const def of defs) {
-        const defPtr = nodePtr(def)
-        const own = this.changedDefs.get(defPtr)
-        if (own && own.size > 0) continue // already marked; nothing to receive
-        const parentName = def.attr('ParentName')?.value
-        if (!parentName) continue
-        const childLoadOrder = this.nodeSource.get(defPtr)?.loadOrder ?? -1
-
-        const changers = new Set<number>()
-        for (const candidatePtr of this.nodesByName.get(parentName) ?? []) {
-          if ((this.nodeSource.get(candidatePtr)?.loadOrder ?? -1) > childLoadOrder) {
-            continue // parent defined later than the child: not its parent
-          }
-          for (const modId of this.changedDefs.get(candidatePtr) ?? []) changers.add(modId)
-        }
-        if (changers.size === 0) continue
-
-        const target = own ?? new Set<number>()
-        for (const modId of changers) {
-          if (!target.has(modId)) {
-            target.add(modId)
-            changedAny = true
-          }
-        }
-        this.changedDefs.set(defPtr, target)
+  /** One surviving XML element per entry, in unified document order. */
+  *serialize() {
+    for (const node of childElements(this.defsRoot)) {
+      const ptr = nodePtr(node)
+      yield {
+        ...this.nodeSource.get(ptr)!,
+        xml: node.toString({ format: false }),
+        changedBy: [...(this.changedDefs.get(ptr) ?? [])],
       }
     }
   }
@@ -1103,19 +956,6 @@ export function isKnownOpClass(opClass: string): boolean {
 
 function normalizeOpClass(classAttr: string | null): string {
   return (classAttr ?? '').toLowerCase()
-}
-
-/**
- * Minimal xpath normalization for the xpathNorm column: trim, collapse
- * whitespace runs, unify string literals to single quotes. No case folding —
- * xpath is case-sensitive in both engines.
- */
-export function normalizeXpath(xpath: string): string {
-  // in XPath, double quotes only occur around string literals
-  return xpath
-    .trim()
-    .replace(/\s+/g, ' ')
-    .replace(/"([^"]*)"/g, "'$1'")
 }
 
 // #endregion

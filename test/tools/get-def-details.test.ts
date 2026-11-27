@@ -3,8 +3,7 @@ import { Database } from 'bun:sqlite'
 import { getDefDetails } from '../../src/tools/get-def-details'
 import { ensureSchema } from '../../src/db/schema'
 import { replaceMods } from '../../src/repositories/mods-repo'
-import { replaceDefs } from '../../src/repositories/defs-repo'
-import { replacePatchedDefs } from '../../src/repositories/patches-repo'
+import { insertRawDefs, insertFinalDefs } from '../../src/repositories/defs-repo'
 
 let db: Database
 
@@ -43,23 +42,15 @@ beforeAll(() => {
     modId,
     loadOrder,
     label: null,
-    filePath: null,
-    mayRequire: null,
+    filePath: modId === 1 ? 'Defs/Core/Guns.xml' : 'Mods/beta.mod/Defs/Guns.xml',
     rawPayload: JSON.stringify({
-      defType: 'ThingDef',
       '@_ParentName': 'BaseGun',
       defName: 'TestGun',
       label,
     }),
-    mergedPayload: JSON.stringify({
-      defType: 'ThingDef',
-      defName: 'TestGun',
-      label,
-      alwaysHaulable: true,
-    }),
   })
 
-  replaceDefs(db, [
+  insertRawDefs(db, [
     defRow(1, 0, 'vanilla gun'),
     defRow(2, 2, 'beta gun'),
     ...['BodyDef', 'ThingDef'].map(defType => ({
@@ -68,10 +59,19 @@ beforeAll(() => {
       modId: 1,
       loadOrder: 0,
       label: null,
-      filePath: null,
-      mayRequire: null,
-      rawPayload: JSON.stringify({ defType, defName: 'SharedName' }),
-      mergedPayload: JSON.stringify({ defType, defName: 'SharedName' }),
+      filePath: 'Defs/Core/Shared.xml',
+      rawPayload: JSON.stringify({ defName: 'SharedName' }),
+    })),
+  ])
+  insertFinalDefs(db, [
+    {
+      defName: 'TestGun', defType: 'ThingDef', modId: 2, loadOrder: 2, filePath: 'Mods/beta.mod/Defs/Guns.xml',
+      label: 'patched gun', changedBy: [2],
+      payload: JSON.stringify({ defName: 'TestGun', label: 'patched gun', alwaysHaulable: true, comps: { li: [{ compClass: 'X' }] } }),
+    },
+    ...['BodyDef', 'ThingDef'].map(defType => ({
+      defName: 'SharedName', defType, modId: 1, loadOrder: 0, filePath: 'Defs/Core/Shared.xml',
+      label: null, changedBy: [], payload: JSON.stringify({ defName: 'SharedName' }),
     })),
   ])
 })
@@ -80,24 +80,10 @@ afterAll(() => db.close())
 
 describe('get-def-details: view=patched', () => {
   test('renders the patched payload with its Patched by line', () => {
-    replacePatchedDefs(db, [
-      {
-        defName: 'TestGun',
-        defType: 'ThingDef',
-        payload: JSON.stringify({
-          defType: 'ThingDef',
-          defName: 'TestGun',
-          label: 'patched gun',
-          comps: { li: [{ compClass: 'X' }] },
-        }),
-        changedBy: [2],
-      },
-    ])
-
     const result = getDefDetails(db, 'TestGun', 'ThingDef', { view: 'patched' })
     const text = result.content[0].text as string
 
-    expect(text).toContain('Lineage: defined by ludeon.rimworld → effective: beta.mod')
+    expect(text).toContain('Authored [ThingDef]: ludeon.rimworld → beta.mod')
     expect(text).toContain('Patched by: beta.mod')
     expect(text).toContain('<label>patched gun</label>')
     expect(text).toContain('<compClass>X</compClass>')
@@ -108,14 +94,13 @@ describe('get-def-details: view=patched', () => {
     })
   })
 
-  test('falls back to the merged view with an explanation when no patched row exists', () => {
-    const result = getDefDetails(db, 'SharedName', 'BodyDef', { view: 'patched' })
-    const text = result.content[0].text as string
-
-    expect(text).toContain('Patched view has no row')
-    expect(text).toContain('showing the merged view instead')
-    // merged payload still rendered
-    expect(text).toContain('<defName>SharedName</defName>')
+  test('a raw-only row is available explicitly and absent from the default view', () => {
+    insertRawDefs(db, [{
+      defName: 'Removed', defType: 'BodyDef', modId: 1, loadOrder: 0,
+      filePath: 'Defs/Core/Body.xml', label: null, rawPayload: '{"defName":"Removed"}',
+    }])
+    expect(getDefDetails(db, 'Removed').isError).toBe(true)
+    expect(getDefDetails(db, 'Removed', 'BodyDef', { view: 'raw' }).structuredContent!.defs).toHaveLength(1)
   })
 
   test('unknown defs in patched view still error out', () => {
@@ -149,7 +134,7 @@ describe('get-def-details', () => {
   })
 
   test('did-you-mean lists at most five candidates', () => {
-    replaceDefs(
+    insertFinalDefs(
       db,
       ['A', 'B', 'C', 'D', 'E', 'F'].map(s => ({
         defName: `DidYouMean_${s}`,
@@ -157,10 +142,8 @@ describe('get-def-details', () => {
         modId: 1,
         loadOrder: 0,
         label: null,
-        filePath: null,
-        mayRequire: null,
-        rawPayload: '{}',
-        mergedPayload: '{}',
+        filePath: 'Defs/Core/Guns.xml',
+        changedBy: [], payload: '{}',
       })),
     )
 
@@ -180,14 +163,14 @@ describe('get-def-details', () => {
     )
   })
 
-  test('renders raw and merged views', () => {
+  test('renders authored and final views', () => {
     const raw = getDefDetails(db, 'TestGun', 'ThingDef', { view: 'raw' }).content[0]
       .text as string
-    const merged = getDefDetails(db, 'TestGun', 'ThingDef').content[0].text as string
+    const final = getDefDetails(db, 'TestGun', 'ThingDef').content[0].text as string
 
     expect(raw).toContain('ParentName="BaseGun"')
     expect(raw).not.toContain('<alwaysHaulable>true</alwaysHaulable>')
-    expect(merged).toContain('<alwaysHaulable>true</alwaysHaulable>')
+    expect(final).toContain('<alwaysHaulable>true</alwaysHaulable>')
   })
 
   test('renders every Def when a name is shared across types', () => {
@@ -201,64 +184,63 @@ describe('get-def-details', () => {
     const text = getDefDetails(db, 'TestGun', 'ThingDef').content[0].text as string
 
     expect(text).toContain(
-      'Lineage: defined by ludeon.rimworld → effective: beta.mod',
+      'Authored [ThingDef]: ludeon.rimworld → beta.mod',
     )
-    expect(text).toContain('<label>beta gun</label>')
+    expect(text).toContain('<label>patched gun</label>')
   })
 
   test('states a single-source lineage without overrides', () => {
     const text = getDefDetails(db, 'SharedName', 'BodyDef').content[0].text as string
 
-    expect(text).toContain('Lineage: defined by ludeon.rimworld (effective)')
+    expect(text).toContain('Effective [ludeon.rimworld] (loadOrder 0)')
   })
 
   test('dup=all lists every mod version along the chain', () => {
-    const text = getDefDetails(db, 'TestGun', 'ThingDef', { dup: 'all' }).content[0]
+    const text = getDefDetails(db, 'TestGun', 'ThingDef', { view: 'raw', dup: 'all' }).content[0]
       .text as string
 
-    expect(text).toContain('--- [ludeon.rimworld] (loadOrder 0) ---')
+    expect(text).toContain('[ludeon.rimworld] (loadOrder 0)')
     expect(text).toContain('<label>vanilla gun</label>')
-    expect(text).toContain('--- [beta.mod] (loadOrder 2, effective) ---')
+    expect(text).toContain('[beta.mod] (loadOrder 2)')
     expect(text).toContain('<label>beta gun</label>')
   })
 
   test('mod filter narrows to one defining mod but keeps the global lineage', () => {
     const text = getDefDetails(db, 'TestGun', 'ThingDef', {
-      dup: 'all',
+      view: 'raw', dup: 'all',
       mod: 'ludeon.rimworld',
     }).content[0].text as string
 
     expect(text).toContain('<label>vanilla gun</label>')
     expect(text).not.toContain('beta gun')
-    // lineage is inherently global: full chain + explicit note
+    // The mod filter narrows the XML sections and leaves the authored chain complete.
     expect(text).toContain(
-      'defined by ludeon.rimworld \u2192 effective: beta.mod',
+      'Authored [ThingDef]: ludeon.rimworld → beta.mod',
     )
-    expect(text).toContain('full global override chain')
   })
 
   test('returns structuredContent alongside the text rendering', () => {
-    const result = getDefDetails(db, 'TestGun', 'ThingDef', { dup: 'all' })
+    const result = getDefDetails(db, 'TestGun', 'ThingDef', { view: 'raw', dup: 'all' })
 
     expect(result.isError).toBeUndefined()
     expect(result.structuredContent).toEqual({
       lineage: [
-        { packageId: 'ludeon.rimworld', loadOrder: 0 },
-        { packageId: 'beta.mod', loadOrder: 2 },
+        { defType: 'ThingDef', packageId: 'ludeon.rimworld', loadOrder: 0 },
+        { defType: 'ThingDef', packageId: 'beta.mod', loadOrder: 2 },
       ],
       defs: [
         {
           defType: 'ThingDef',
           packageId: 'ludeon.rimworld',
           loadOrder: 0,
-          filePath: null,
+          filePath: 'Defs/Core/Guns.xml',
           xml: expect.stringContaining('<label>vanilla gun</label>'),
         },
         {
           defType: 'ThingDef',
           packageId: 'beta.mod',
           loadOrder: 2,
-          filePath: null,
+          filePath: 'Mods/beta.mod/Defs/Guns.xml',
           xml: expect.stringContaining('<label>beta gun</label>'),
         },
       ],

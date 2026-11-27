@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite'
-import type { ModSource, ModsRow, SqlNamedParams } from '../types'
+import type { ModSource, ModsManifest, ModsRow, SqlNamedParams } from '../types'
 
 export interface ModInsertRow {
   packageId: string
@@ -65,37 +65,45 @@ export function getModByPackageId(db: Database, packageId: string): ModsRow | nu
   )
 }
 
-export function getModByDataCategory(db: Database, category: string): ModsRow | null {
-  return (
-    db
-      .query<ModsRow, SqlNamedParams>('SELECT * FROM mods WHERE dataCategory = $category')
-      .get({ $category: category }) ?? null
-  )
+export function insertFromManifest(db: Database, manifest: ModsManifest): void {
+  const rows: ModInsertRow[] = manifest.mods.map(mod => ({
+    packageId: mod.packageId,
+    name: mod.name,
+    source: mod.source,
+    assetPath: mod.assetPath,
+    loadOrder: mod.loadOrder,
+    inProfile: mod.inProfile,
+    activeFolders: mod.activeFolders,
+    warnings: [...mod.warnings, ...mod.issues.map(i => `${i.kind}: ${i.detail}`)],
+    dataCategory: mod.dataCategory ?? null,
+  }))
+
+  for (const extra of manifest.discoveredNotInProfile) {
+    rows.push({
+      packageId: extra.packageId,
+      name: extra.name,
+      source: extra.source,
+      assetPath: '',
+      loadOrder: -1,
+      inProfile: false,
+      activeFolders: [],
+      warnings: extra.warnings,
+      dataCategory: extra.dataCategory ?? null,
+    })
+  }
+
+  replaceMods(db, rows)
+  const keep = new Set(rows.map(row => row.packageId))
+  for (const { packageId } of db.query<{ packageId: string }, []>('SELECT packageId FROM mods').all()) {
+    if (!keep.has(packageId)) db.query('DELETE FROM mods WHERE packageId = ?').run(packageId)
+  }
 }
 
-export function countMods(db: Database): number {
-  return (db.query('SELECT COUNT(*) AS n FROM mods').get() as { n: number }).n
-}
-
-/** packageIds of the current dev profile: the MayRequire evaluation set. */
-export function listInProfilePackageIds(db: Database): string[] {
-  return db
-    .query<{ packageId: string }, SqlNamedParams>(
-      'SELECT packageId FROM mods WHERE inProfile = 1',
+export function getPackageIdMap(db: Database): Map<number, string> {
+  const rows = db
+    .query<{ modId: number; packageId: string }, SqlNamedParams>(
+      'SELECT modId, packageId FROM mods',
     )
     .all({})
-    .map(row => row.packageId)
-}
-
-/**
- * Display names of profile-active mods: the PatchOperationFindMod match set
- * (game: ModLister.HasActiveModWithName — exact, case-sensitive).
- */
-export function listInProfileModNames(db: Database): string[] {
-  return db
-    .query<{ name: string | null }, SqlNamedParams>(
-      'SELECT name FROM mods WHERE inProfile = 1 AND name IS NOT NULL',
-    )
-    .all({})
-    .map(row => row.name!)
+  return new Map(rows.map(row => [row.modId, row.packageId]))
 }

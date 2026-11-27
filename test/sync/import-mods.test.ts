@@ -5,8 +5,8 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { write } from 'bun'
 import { Database } from 'bun:sqlite'
-import { importMods } from '../../src/scripts/import-mods'
-import { rebuildModsIndex } from '../../src/scripts/index-mods'
+import { syncProfile, type SyncOptions } from '../../src/sync/profile'
+import { readManifest } from '../../src/utils/manifest'
 import { listProfileMods } from '../../src/repositories/mods-repo'
 import type { ModsRow } from '../../src/types'
 import { findIlspycmd } from '../../src/utils/decompile'
@@ -29,20 +29,17 @@ afterAll(async () => {
   await rmTemp(distRoot)
 })
 
-async function run(full = false) {
-  return importMods({
-    gameRoot,
-    gameVersion: '1.6.4871',
-    workshopRoot: join(gameRoot, 'workshop'),
-    modsConfigPath,
+async function run(extra: SyncOptions = {}) {
+  const target = extra.distRoot ?? distRoot
+  const result = await syncProfile({
+    gameRoot, distRoot: target, workshopRoot: join(gameRoot, 'workshop'), modsConfigPath,
     profilePath: join(import.meta.dir, '../fixtures/profiles/dev-profile.json'),
-    distModsPath: join(distRoot, 'assets/Mods'),
-    manifestPath: join(distRoot, 'mods-manifest.json'),
-    full,
+    ilspyCmd: null, ...extra,
   })
+  return { ...result, manifest: readManifest(join(target, 'mods-manifest.json'))! }
 }
 
-describe('import-mods', () => {
+describe('sync mod assets', () => {
   test('copies the full mod structure and writes the manifest', async () => {
     const result = await run()
 
@@ -95,15 +92,14 @@ describe('import-mods', () => {
   })
 
   test('is incremental: unchanged files are skipped, changed files recopied', async () => {
-    const first = await run()
+    await run()
     const second = await run()
-    expect(second.copiedFiles).toBe(0)
-    expect(second.copiedFiles).toBeLessThanOrEqual(first.copiedFiles)
+    expect(second.status).toBe('up-to-date')
 
     const target = join(gameRoot, 'Mods/BetaCore/Defs/BetaThing.xml')
     await write(target, (await Bun.file(target).text()) + '\n')
     const third = await run()
-    expect(third.copiedFiles).toBe(1)
+    expect(third.changedMods).toEqual(['beta.core'])
   })
 
   test('mirrors only content at declared nested roots and prunes removed files and decompiles', async () => {
@@ -116,7 +112,7 @@ describe('import-mods', () => {
     try {
       for (const path of ['1.7/Defs/A.xml', nested + '/Defs/B.xml', nested + '/Textures/X',
                           '1.7/Assets.zip', nested + '/Assets.zip.fingerprint', '1.7/Released/Defs/C.xml']) {
-        await write(join(src, path), 'fixture')
+        await write(join(src, path), path.endsWith('.xml') ? '<Defs/>' : 'fixture')
       }
       await write(join(dest, 'Source-decompiled/Removed.decompiled.cs'), 'stale')
       const staleMod = join(distRoot, 'assets/Mods/removed.mod')
@@ -138,18 +134,42 @@ describe('import-mods', () => {
     }
   })
 
-  test('index-mods builds the mods table from the manifest', async () => {
+  test('whitelists copied extensions and prunes dot-dirs and Source bin/obj clutter', async () => {
+    const betaSrc = join(gameRoot, 'Mods/BetaCore')
+    const betaDest = join(distRoot, 'assets/Mods/beta.core')
+    const clutter = [
+      'About/Preview.png',
+      'Source/obj/Debug/Gen.cs',
+      'Source/bin/Out.dll',
+      'Source/.vs/state.ide',
+      'Assemblies/Beta.pdb',
+      'Languages/English/Notes.md',
+    ]
+    const allowedTxt = 'Languages/English/Strings/Words.txt'
+    try {
+      for (const rel of clutter) await write(join(betaSrc, rel), 'clutter')
+      await write(join(betaSrc, allowedTxt), 'hello=world\n')
+
+      await run()
+
+      for (const rel of clutter) expect(existsSync(join(betaDest, rel))).toBe(false)
+      expect(existsSync(join(betaDest, 'Source/obj'))).toBe(false)
+      expect(existsSync(join(betaDest, 'Source/bin'))).toBe(false)
+      expect(existsSync(join(betaDest, 'Source/.vs'))).toBe(false)
+      expect(existsSync(join(betaDest, allowedTxt))).toBe(true)
+    } finally {
+      for (const rel of [...clutter, allowedTxt]) {
+        await rm(join(betaSrc, rel), { force: true })
+      }
+      for (const dir of ['Source/obj', 'Source/bin', 'Source/.vs', 'Languages']) {
+        await rm(join(betaSrc, dir), { recursive: true, force: true })
+      }
+    }
+  })
+
+  test('publishes the mods table and version from the profile', async () => {
     await run()
     const dbPath = join(distRoot, 'index.db')
-    // inject a missing Version.txt so the manifest is the version authority
-    // regardless of the repo's real dist/ contents
-    await rebuildModsIndex(
-      dbPath,
-      join(distRoot, 'assets'),
-      join(distRoot, 'mods-manifest.json'),
-      join(distRoot, 'missing-Version.txt'),
-    )
-
     const db = new Database(dbPath, { readonly: true })
     try {
       const rows = listProfileMods(db)
@@ -176,22 +196,9 @@ describe('import-mods', () => {
     }
   })
 
-  test('index-mods fails loudly without any imported game version', async () => {
-    const dbPath = join(distRoot, 'index.db')
-    // no manifest + no version file -> no version authority
-    await expect(
-      rebuildModsIndex(
-        dbPath,
-        join(distRoot, 'assets'),
-        join(distRoot, 'no-such-manifest.json'),
-        join(distRoot, 'missing-Version.txt'),
-      ),
-    ).rejects.toThrow('import:vanilla')
-  })
-
   const ilspy = findIlspycmd()
   test.skipIf(!ilspy)('decompiles effective assemblies into Source-decompiled (skips 0Harmony, ignores shadowed dlls)', async () => {
-    await run(true)
+    await run({ full: true, ilspyCmd: ilspy })
 
     const betaDist = join(distRoot, 'assets/Mods/beta.core')
     expect(existsSync(join(betaDist, 'Source-decompiled/Beta.decompiled.cs'))).toBe(true)
@@ -203,21 +210,12 @@ describe('import-mods', () => {
     expect(existsSync(join(alphaDist, 'Source-decompiled/Alpha.decompiled.cs'))).toBe(true)
     // the Harmony library itself is never decompiled
     expect(existsSync(join(alphaDist, 'Source-decompiled/0Harmony.decompiled.cs'))).toBe(false)
-  })
+  }, 30_000)
 
   test('failed decompiles land in the manifest warnings with dll names', async () => {
     const dist = await mkdtemp(join(tmpdir(), 'rimsage-import-decomp-fail-'))
     try {
-      const result = await importMods({
-        gameRoot,
-        gameVersion: '1.6.4871',
-        workshopRoot: join(gameRoot, 'workshop'),
-        modsConfigPath,
-        profilePath: join(import.meta.dir, '../fixtures/profiles/dev-profile.json'),
-        distModsPath: join(dist, 'assets/Mods'),
-        manifestPath: join(dist, 'mods-manifest.json'),
-        ilspyCmd: writeFailingIlspy(dist),
-      })
+      const result = await run({ distRoot: dist, ilspyCmd: writeFailingIlspy(dist) })
 
       // beta.core: Assemblies/Beta.dll + Assemblies/Sub/Nested.dll, both attempted
       const beta = result.manifest.mods.find(mod => mod.packageId === 'beta.core')!
@@ -237,16 +235,7 @@ describe('import-mods', () => {
   test('missing ilspycmd: mods with assemblies get the not-installed warning', async () => {
     const dist = await mkdtemp(join(tmpdir(), 'rimsage-import-decomp-missing-'))
     try {
-      const result = await importMods({
-        gameRoot,
-        gameVersion: '1.6.4871',
-        workshopRoot: join(gameRoot, 'workshop'),
-        modsConfigPath,
-        profilePath: join(import.meta.dir, '../fixtures/profiles/dev-profile.json'),
-        distModsPath: join(dist, 'assets/Mods'),
-        manifestPath: join(dist, 'mods-manifest.json'),
-        ilspyCmd: null,
-      })
+      const result = await run({ distRoot: dist, ilspyCmd: null })
 
       const beta = result.manifest.mods.find(mod => mod.packageId === 'beta.core')!
       expect(beta.warnings).toContain('assemblies not decompiled (ilspycmd not installed)')

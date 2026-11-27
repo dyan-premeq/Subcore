@@ -10,9 +10,8 @@ function entry(
   def: Def,
   modId = 1,
   loadOrder = 0,
-  defType = 'ThingDef',
 ): DefEntry {
-  return { def, defType, modId, loadOrder }
+  return { def, modId, loadOrder, patchAdded: false, changedBy: [] }
 }
 
 describe('def-resolver', () => {
@@ -28,7 +27,7 @@ describe('def-resolver', () => {
       },
     ]
 
-    expect(processDefs(defs.map(d => entry(d))).resolved[2]).toMatchObject({
+    expect(processDefs(defs.map(d => entry(d))).resolved[2].def).toMatchObject({
       defName: 'Child',
       label: 'child',
       a: 1,
@@ -43,7 +42,7 @@ describe('def-resolver', () => {
       { defName: 'Child', '@_ParentName': 'Base', list: [3] },
     ]
 
-    expect(processDefs(defs.map(d => entry(d))).resolved[1].list).toEqual([1, 2, 3])
+    expect(processDefs(defs.map(d => entry(d))).resolved[1].def.list).toEqual([1, 2, 3])
   })
 
   test('replaces nodes marked Inherit=false and strips the marker', () => {
@@ -57,7 +56,7 @@ describe('def-resolver', () => {
     ]
 
     // game: parent children are discarded, the Inherit attr must not leak
-    expect(processDefs(defs.map(d => entry(d))).resolved[1].data).toEqual({ c: 3 })
+    expect(processDefs(defs.map(d => entry(d))).resolved[1].def.data).toEqual({ c: 3 })
   })
 
   test('child attributes fully replace parent attributes', () => {
@@ -72,7 +71,7 @@ describe('def-resolver', () => {
       { defName: 'Child', '@_ParentName': 'Base', label: 'child label' },
     ]
 
-    const resolved = processDefs(defs.map(d => entry(d))).resolved[1]!
+    const resolved = processDefs(defs.map(d => entry(d))).resolved[1]!.def
     expect(resolved['@_MayRequire']).toBeUndefined()
     expect(resolved['@_Abstract']).toBeUndefined()
     expect(resolved.label).toBe('child label')
@@ -85,7 +84,7 @@ describe('def-resolver', () => {
       { defName: 'Child', '@_Name': 'NamedChild', '@_ParentName': 'Base' },
     ]
 
-    const resolved = processDefs(defs.map(d => entry(d))).resolved[1]!
+    const resolved = processDefs(defs.map(d => entry(d))).resolved[1]!.def
     expect(resolved['@_Name']).toBeUndefined()
     expect(resolved['@_ParentName']).toBeUndefined()
   })
@@ -96,7 +95,7 @@ describe('def-resolver', () => {
       { defName: 'Child', '@_ParentName': 'Base', comps: '' },
     ]
 
-    expect(processDefs(defs.map(d => entry(d))).resolved[1].comps).toEqual({
+    expect(processDefs(defs.map(d => entry(d))).resolved[1].def.comps).toEqual({
       li: [{ x: 1 }, { y: 2 }],
     })
   })
@@ -107,7 +106,7 @@ describe('def-resolver', () => {
       { defName: 'Child', '@_ParentName': 'Base', desc: { '#text': 'plain' } },
     ]
 
-    expect(processDefs(defs.map(d => entry(d))).resolved[1].desc).toEqual({
+    expect(processDefs(defs.map(d => entry(d))).resolved[1].def.desc).toEqual({
       '#text': 'plain',
     })
   })
@@ -125,8 +124,8 @@ describe('def-resolver', () => {
     ]
 
     const resolved = processDefs(defs).resolved
-    expect(resolved[2]!.v).toBe('early')
-    expect(resolved[3]!.v).toBe('late')
+    expect(resolved[2]!.def.v).toBe('early')
+    expect(resolved[3]!.def.v).toBe('late')
   })
 
   test('rejects a duplicate @Name inside one mod (first wins)', () => {
@@ -136,13 +135,26 @@ describe('def-resolver', () => {
       entry({ defName: 'Child', '@_ParentName': 'X' }, 1, 0),
     ]
 
-    const { resolved, nameRegistry, issues } = processDefs(defs)
+    const { resolved, issues } = processDefs(defs)
 
-    expect(resolved[2]!.v).toBe('first')
-    expect(nameRegistry.filter(r => r.name === 'X')).toHaveLength(1)
+    expect(resolved[2]!.def.v).toBe('first')
     expect(issues).toContainEqual(
       expect.objectContaining({ kind: 'duplicate-name', name: 'X' }),
     )
+  })
+
+  test('inherits patch provenance only from the selected template, including null-mod parents', () => {
+    const early = { ...entry({ '@_Name': 'Base', value: 'early' }, 1, 0), changedBy: [10] }
+    const late = { ...entry({ '@_Name': 'Base', value: 'late' }, 2, 2), changedBy: [11] }
+    const child = entry({ defName: 'Child', '@_ParentName': 'Base' }, 2, 2)
+    const fromPatch = { ...child, patchAdded: true, changedBy: [12] }
+    const patchParent = { ...entry({ '@_Name': 'Base', value: 'patch' }, 3, 3), patchAdded: true, changedBy: [13] }
+
+    const resolve = (parents: DefEntry[], node: DefEntry) => processDefs([node, ...parents]).resolved[0]
+    expect(resolve([early, late], child)).toMatchObject({ def: { value: 'late' }, changedBy: [11] })
+    expect(resolve([early, late], fromPatch)).toMatchObject({ def: { value: 'early' }, changedBy: [10, 12] })
+    expect(resolve([early, late, patchParent], fromPatch)).toMatchObject({ def: { value: 'patch' }, changedBy: [13, 12] })
+    expect(resolve([patchParent], child)).toMatchObject({ def: { value: 'patch' }, changedBy: [13] })
   })
 
   // #endregion
@@ -156,7 +168,7 @@ describe('def-resolver', () => {
 
     const { resolved, issues } = processDefs(defs.map(d => entry(d)))
 
-    expect(resolved[0]).toMatchObject({ defName: 'Orphan', label: 'orphan' })
+    expect(resolved[0].def).toMatchObject({ defName: 'Orphan', label: 'orphan' })
     expect(issues).toContainEqual(
       expect.objectContaining({ kind: 'missing-parent', name: 'GhostBase' }),
     )
@@ -169,12 +181,12 @@ describe('def-resolver', () => {
     ]
 
     const { resolved, issues } = processDefs(defs)
-    expect(resolved[0]).toMatchObject({ defName: 'Early' })
-    expect(resolved[0]!.v).toBeUndefined()
+    expect(resolved[0].def).toMatchObject({ defName: 'Early' })
+    expect(resolved[0]!.def.v).toBeUndefined()
     expect(issues.some(i => i.kind === 'missing-parent')).toBe(true)
   })
 
-  test('cycle members stay raw and defs above the cycle merge with the raw parent', () => {
+  test('cycle members and children with no resolved parent stay raw', () => {
     const defs: DefEntry[] = [
       entry({ '@_Name': 'A', '@_ParentName': 'B', a: 1 }, 1, 0),
       entry({ '@_Name': 'B', '@_ParentName': 'A', b: 1 }, 1, 0),
@@ -185,43 +197,18 @@ describe('def-resolver', () => {
     const { resolved, issues } = processDefs(defs)
 
     // cycle members: raw, no cross-contamination
-    expect(resolved[0]).toMatchObject({ a: 1 })
-    expect(resolved[0]!.b).toBeUndefined()
-    expect(resolved[1]).toMatchObject({ b: 1 })
-    expect(resolved[1]!.a).toBeUndefined()
-    // above the cycle: merged with the raw parent
-    expect(resolved[2]).toMatchObject({ b: 1, c: 1 })
-    expect(resolved[3]).toMatchObject({ hp: 5 })
+    expect(resolved[0].def).toMatchObject({ a: 1 })
+    expect(resolved[0]!.def.b).toBeUndefined()
+    expect(resolved[1].def).toMatchObject({ b: 1 })
+    expect(resolved[1]!.def.a).toBeUndefined()
+    // XmlInheritance never visits this child from any root.
+    expect(resolved[2].def).toMatchObject({ c: 1 })
+    expect(resolved[2].def.b).toBeUndefined()
+    expect(resolved[3].def).toMatchObject({ hp: 5 })
     expect(issues.some(i => i.kind === 'cycle')).toBe(true)
   })
 
   // #endregion
-
-  test('registers named defs (abstract or not) for def_names', () => {
-    const defs: DefEntry[] = [
-      entry({ '@_Name': 'AbstractBase', '@_Abstract': 'True' }, 1, 0),
-      entry({ defName: 'ConcreteGun', '@_Name': 'ConcreteGun' }, 2, 1, 'ThingDef'),
-    ]
-
-    const { nameRegistry } = processDefs(defs)
-
-    expect(nameRegistry).toEqual([
-      {
-        name: 'AbstractBase',
-        modId: 1,
-        loadOrder: 0,
-        defType: 'ThingDef',
-        defName: null,
-      },
-      {
-        name: 'ConcreteGun',
-        modId: 2,
-        loadOrder: 1,
-        defType: 'ThingDef',
-        defName: 'ConcreteGun',
-      },
-    ])
-  })
 })
 
 describe('isMayRequireSatisfied', () => {

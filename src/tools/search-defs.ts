@@ -1,33 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
-import type { SqlNamedParams } from '../types'
 import { textResponse } from '../utils/mcp-response'
-import {
-  searchDefsEffective,
-  type DefSearchResultRow,
-} from '../repositories/defs-repo'
-
-export interface SearchDefsOptions {
-  query?: string
-  defType?: string
-  mod?: string
-  limit?: number
-  /** 'effective' (default) = load-order winner only; 'all' = every mod version */
-  dup?: 'effective' | 'all'
-}
-
-export function searchDefsImpl(
-  db: Database,
-  query: string = '',
-  defType?: string,
-  mod?: string,
-  limit: number = 20,
-  dup: 'effective' | 'all' = 'effective',
-): { results: DefSearchResultRow[]; total: number } {
-  const rows = searchDefsEffective(db, query, defType, mod, limit, dup)
-  const total = rows[0]?.total ?? 0
-  return { results: rows, total }
-}
+import { searchDefRows } from '../repositories/defs-repo'
 
 /** Registered as outputSchema for search_defs in server.ts. */
 export const searchDefsOutputSchema = z.object({
@@ -38,7 +12,7 @@ export const searchDefsOutputSchema = z.object({
       defType: z.string(),
       label: z.string().nullable(),
       packageId: z.string(),
-      versions: z.number(),
+      versions: z.number().describe('This source plus other authored versions of the same Def type and name.'),
     }),
   ),
 })
@@ -53,7 +27,8 @@ export function searchDefs(
   limit: number = 20,
   dup: 'effective' | 'all' = 'effective',
 ): ReturnType<typeof textResponse> & { structuredContent: SearchDefsStructured } {
-  const { results, total } = searchDefsImpl(db, query, defType, mod, limit, dup)
+  const results = searchDefRows(db, query, defType, mod, limit, dup)
+  const total = results[0]?.total ?? 0
 
   // every success result must carry structuredContent once an outputSchema is
   // registered — the SDK validates it before the result leaves the server
@@ -81,17 +56,13 @@ export function searchDefs(
     }
   }
 
-  // every line carries the owning [packageId]
-  const formatted = results
+  let finalOutput = results
     .map(r => {
       const labelStr = r.label ? ` (label: "${r.label}")` : ''
-      const overridden =
-        dup === 'effective' && r.versions > 1 ? ` (+${r.versions - 1} overridden)` : ''
-      return `[${r.packageId}] [${r.defType}] ${r.defName}${labelStr}${overridden}`
+      const versions = dup === 'effective' && r.versions > 1 ? ` (${r.versions} source versions)` : ''
+      return `[${r.packageId}] [${r.defType}] ${r.defName}${labelStr}${versions}`
     })
     .join('\n')
-
-  let finalOutput = formatted
 
   if (results.length < total) {
     finalOutput += `\n\n[TRUNCATED] Showing ${results.length}/${total} results.`

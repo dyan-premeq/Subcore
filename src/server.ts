@@ -17,13 +17,12 @@ import pkg from '../package.json'
 
 const name = 'subcore'
 const version = pkg.version
-const sandbox = new PathSandbox('dist/assets')
+const sandbox = new PathSandbox(assetsPath)
 
 const instructions = `Subcore indexes a local RimWorld install plus a dev profile of mods. Queries read the last published index.
 
 Routing:
-- Know the defName -> get_def_details (view=patched for what the game actually
-  loads; merged for the inheritance-resolved authoring view)
+- Know the defName -> get_def_details (default: surviving def after patches and inheritance; view=raw for authored XML)
 - Looking for or listing defs -> search_defs (indexed, fast; omit query to
   enumerate all defs for a mod and/or defType)
 - Colloquial / slang / paraphrased descriptions -> if literal keywords return 0
@@ -189,22 +188,22 @@ function registerTools(server: McpServer) {
           .optional()
           .describe('Type filter (e.g. `ThingDef`, `JobDef`).'),
         view: z
-          .enum(['merged', 'raw', 'patched'])
-          .default('merged')
+          .enum(['patched', 'raw'])
+          .default('patched')
           .describe(
-            'merged = inheritance-resolved XML, raw = as authored, patched = after XML patch evaluation (what the game actually loads; falls back to merged when unavailable).',
+            'patched returns the surviving definition after patches and inheritance. raw returns XML as authored.',
           ),
         mod: z
           .string()
           .optional()
           .describe(
-            'packageId filter (e.g. "mehni.pickupandhaul"); with dup="all" reads one specific mod version.',
+            'Filter by source packageId. Use view="raw" and dup="all" to select an overridden mod version.',
           ),
         dup: z
           .enum(['effective', 'all'])
           .default('effective')
           .describe(
-            'effective = the load-order winner (what the game uses); all = every defining mod\'s version along the override chain.',
+            'Applies to view="raw". effective returns the last authored version and all returns every defining mod in load order.',
           ),
       }),
       outputSchema: defDetailsOutputSchema,
@@ -247,7 +246,7 @@ function registerTools(server: McpServer) {
           .enum(['effective', 'all'])
           .default('effective')
           .describe(
-            'effective = only the load-order winner per def; all = every mod\'s version.',
+            'effective searches surviving defs by final name and label, including patch-created defs. all searches authored versions.',
           ),
       }),
       outputSchema: searchDefsOutputSchema,
@@ -334,7 +333,7 @@ function registerTools(server: McpServer) {
           .string()
           .optional()
           .describe(
-            'Find patches targeting this defName (e.g. `Pawn`). Requires patch evaluation (not --skip-patches).',
+            'Find operations that directly selected or introduced this defName (e.g. `Pawn`).',
           ),
         packageId: z
           .string()
@@ -407,7 +406,7 @@ function registerTools(server: McpServer) {
     {
       title: 'Find all references',
       description:
-        'START HERE to trace who uses, spawns, consumes or references something. Exhaustive across ALL layers at once: vanilla Defs and Source, mod XML and decompiled C#, XML patches, Harmony patches. Takes one exact identifier: a defName, C# type, or method name.',
+        'START HERE to trace who uses, spawns, consumes or references something. Returns surviving defs, source mentions, XML patch operations and Harmony patches. Takes one exact identifier: a defName, C# type, or method name.',
       inputSchema: z.strictObject({
         name: z
           .string()

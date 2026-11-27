@@ -6,19 +6,16 @@ import { compareStrings } from './compare'
  */
 export interface DefEntry {
   def: Def
-  defType: string
   modId: number
   loadOrder: number
+  /** Newly created top-level nodes have no ModContentPack in XmlInheritance. */
+  patchAdded: boolean
+  changedBy: number[]
 }
 
-/** Row for the def_names registry table: @Name → defining mod. */
-export interface NameRegistration {
-  name: string
-  modId: number
-  loadOrder: number
-  defType: string
-  /** abstract templates have no defName */
-  defName: string | null
+interface ResolvedDef {
+  def: Def
+  changedBy: number[]
 }
 
 export type DefResolveIssueKind = 'missing-parent' | 'cycle' | 'duplicate-name'
@@ -35,24 +32,90 @@ export interface DefResolveIssue {
 
 export interface DefResolution {
   /** same order as the input entries */
-  resolved: Def[]
-  nameRegistry: NameRegistration[]
+  resolved: ResolvedDef[]
   issues: DefResolveIssue[]
 }
 
-/**
- * XML inheritance with the semantics of Verse.XmlInheritance:
- * best parent = same-@Name candidate with the highest loadOrder ≤ the child's,
- * same-mod duplicate names are rejected, missing parents / cycles degrade to
- * raw nodes instead of throwing, child attributes fully replace parent ones.
- */
+/** Register templates, link each child to its selected parent, then resolve from the roots (Verse.XmlInheritance). */
 export function processDefs(entries: DefEntry[]): DefResolution {
-  const resolver = new DefResolver(entries)
-  return {
-    resolved: entries.map(entry => resolver.resolve(entry)),
-    nameRegistry: resolver.nameRegistry,
-    issues: resolver.issues,
+  const registry = new Map<string, DefEntry[]>()
+  const rejected = new Set<DefEntry>()
+  const issues: DefResolveIssue[] = []
+  const report = (kind: DefResolveIssueKind, entry: DefEntry, name: string, detail: string) => {
+    issues.push({ kind, name, modId: entry.modId, loadOrder: entry.loadOrder, defName: entry.def.defName ?? null, detail })
   }
+
+  for (const entry of entries) {
+    const name = entry.def['@_Name']
+    if (!name) continue
+    const candidates = registry.get(name) ?? []
+    if (candidates.some(candidate => inheritanceOwner(candidate) === inheritanceOwner(entry))) {
+      report('duplicate-name', entry, name, `duplicate @Name "${name}" inside one mod; keeping the first registration`)
+      rejected.add(entry)
+    } else {
+      candidates.push(entry)
+      registry.set(name, candidates)
+    }
+  }
+  for (const candidates of registry.values()) candidates.sort((a, b) => a.loadOrder - b.loadOrder)
+
+  const children = new Map<DefEntry, DefEntry[]>()
+  const resolved = new Map<DefEntry, ResolvedDef>()
+  const queue: DefEntry[] = []
+  for (const entry of entries) {
+    const name = rejected.has(entry) ? undefined : entry.def['@_ParentName']
+    const parent = name && bestParent(registry.get(name) ?? [], entry)
+    if (parent) {
+      const siblings = children.get(parent) ?? []
+      siblings.push(entry)
+      children.set(parent, siblings)
+    } else {
+      if (name) {
+        report('missing-parent', entry, name, `parent "${name}" not found at load order ${entry.loadOrder}`)
+      }
+      resolved.set(entry, asRoot(entry))
+      queue.push(entry)
+    }
+  }
+
+  // A child receives the selected parent's complete attribution even if it has direct changes.
+  for (const parent of queue) {
+    const inherited = resolved.get(parent)!
+    for (const child of children.get(parent) ?? []) {
+      resolved.set(child, {
+        def: sortDefKeys(stripInheritanceAttrs(mergeNodes(inherited.def, child.def) as Def)),
+        changedBy: [...new Set([...inherited.changedBy, ...child.changedBy])],
+      })
+      queue.push(child)
+    }
+  }
+
+  return {
+    resolved: entries.map(entry => {
+      const result = resolved.get(entry)
+      if (result) return result
+      // GetResolvedNodeFor returns the original XML for every node unreachable from a root.
+      const name = entry.def['@_ParentName']!
+      report('cycle', entry, name, `unresolved cyclic inheritance through "${name}"; using the original definition`)
+      return asRoot(entry)
+    }),
+    issues,
+  }
+}
+
+function asRoot(entry: DefEntry): ResolvedDef {
+  return { def: sortDefKeys(stripInheritanceAttrs(entry.def)), changedBy: entry.changedBy }
+}
+
+function inheritanceOwner(entry: DefEntry): number | null {
+  return entry.patchAdded ? null : entry.modId
+}
+
+/** Verse.XmlInheritance.GetBestParentFor, including the null-ModContentPack branch. */
+function bestParent(candidates: DefEntry[], child: DefEntry): DefEntry | undefined {
+  const patchParent = candidates.find(entry => entry.patchAdded)
+  if (child.patchAdded) return patchParent ?? candidates[0]
+  return candidates.findLast(entry => !entry.patchAdded && entry.loadOrder <= child.loadOrder) ?? patchParent
 }
 
 // #region MayRequire
@@ -76,179 +139,6 @@ export function isMayRequireSatisfied(
 }
 
 // #endregion
-
-interface Candidate {
-  modId: number
-  loadOrder: number
-  def: Def
-}
-
-type ParentResolution =
-  | { kind: 'resolved'; def: Def }
-  | { kind: 'missing' }
-  // rawDef: the cycle member's as-authored def, for callers above the cycle
-  | { kind: 'cycle'; members: ReadonlySet<string>; rawDef?: Def }
-
-class DefResolver {
-  readonly nameRegistry: NameRegistration[] = []
-  readonly issues: DefResolveIssue[] = []
-
-  /** @Name → candidates sorted by loadOrder asc (at most one per mod) */
-  private readonly registry = new Map<string, Candidate[]>()
-  private readonly reportedMissing = new Set<string>()
-  private readonly reportedCycles = new Set<string>()
-
-  constructor(entries: DefEntry[]) {
-    for (const entry of entries) {
-      const name = entry.def['@_Name']
-      if (!name) continue
-
-      const candidates = this.registry.get(name) ?? []
-      if (candidates.some(candidate => candidate.modId === entry.modId)) {
-        // game (XmlInheritance.TryRegister): same-mod duplicate Name → error,
-        // the node is not registered (first registration wins)
-        this.issues.push({
-          kind: 'duplicate-name',
-          name,
-          modId: entry.modId,
-          loadOrder: entry.loadOrder,
-          defName: entry.def.defName ?? null,
-          detail: `duplicate @Name "${name}" inside one mod; keeping the first registration`,
-        })
-        continue
-      }
-      candidates.push({ modId: entry.modId, loadOrder: entry.loadOrder, def: entry.def })
-      candidates.sort((a, b) => a.loadOrder - b.loadOrder || a.modId - b.modId)
-      this.registry.set(name, candidates)
-
-      this.nameRegistry.push({
-        name,
-        modId: entry.modId,
-        loadOrder: entry.loadOrder,
-        defType: entry.defType,
-        defName: entry.def.defName ?? null,
-      })
-    }
-  }
-
-  resolve(entry: DefEntry): Def {
-    const def = entry.def
-    const parentName = def['@_ParentName']
-    if (!parentName) return sortDefKeys(stripInheritanceAttrs(def))
-
-    const ownName = def['@_Name']
-    const parent = this.resolveParent(parentName, entry.loadOrder, ownName ? [ownName] : [])
-
-    if (parent.kind === 'missing') {
-      // game (GetBestParentFor): missing parent is a logged error, not a
-      // crash — the def deserializes as a root node
-      this.pushMissing(parentName, {
-        modId: entry.modId,
-        loadOrder: entry.loadOrder,
-        defName: entry.def.defName ?? null,
-      })
-      return sortDefKeys(stripInheritanceAttrs(def))
-    }
-    if (parent.kind === 'cycle') {
-      this.pushCycle(parent.members, {
-        modId: entry.modId,
-        loadOrder: entry.loadOrder,
-        defName: entry.def.defName ?? null,
-      })
-      if (ownName && parent.members.has(ownName)) {
-        // cycle member: the def stays as authored (game: node unresolved)
-        return sortDefKeys(stripInheritanceAttrs(def))
-      }
-      // above the cycle: merge with the unresolved (raw) parent
-      const merged = mergeNodes(parent.rawDef!, def) as Def
-      return sortDefKeys(stripInheritanceAttrs(merged))
-    }
-
-    const merged = mergeNodes(parent.def, def) as Def
-    return sortDefKeys(stripInheritanceAttrs(merged))
-  }
-
-  /**
-   * Resolve the parent candidate for `name` as seen from a node at `limit`
-   * (game GetBestParentFor: highest loadOrder ≤ limit), recursing through the
-   * candidate's own ancestry.
-   */
-  private resolveParent(name: string, limit: number, stack: string[]): ParentResolution {
-    const duplicateAt = stack.indexOf(name)
-    if (duplicateAt !== -1) {
-      return { kind: 'cycle', members: new Set(stack.slice(duplicateAt)) }
-    }
-
-    const best = bestCandidate(this.registry.get(name) ?? [], limit)
-    if (!best) return { kind: 'missing' }
-
-    const parentDef = best.def
-    const grandParentName = parentDef['@_ParentName']
-    if (!grandParentName) return { kind: 'resolved', def: parentDef }
-
-    const up = this.resolveParent(grandParentName, best.loadOrder, [...stack, name])
-    const context = {
-      modId: best.modId,
-      loadOrder: best.loadOrder,
-      defName: parentDef.defName ?? null,
-    }
-
-    if (up.kind === 'missing') {
-      // game: unresolved ancestor falls back to the original node
-      this.pushMissing(grandParentName, context)
-      return { kind: 'resolved', def: parentDef }
-    }
-    if (up.kind === 'cycle') {
-      this.pushCycle(up.members, context)
-      if (up.members.has(name)) {
-        // this node is part of the cycle: stays raw (unresolved)
-        return { kind: 'cycle', members: up.members, rawDef: parentDef }
-      }
-      return { kind: 'resolved', def: parentDef }
-    }
-
-    return { kind: 'resolved', def: mergeNodes(up.def, parentDef) as Def }
-  }
-
-  private pushMissing(
-    name: string,
-    context: { modId: number; loadOrder: number; defName: string | null },
-  ): void {
-    const key = `${name}@${context.loadOrder}`
-    if (this.reportedMissing.has(key)) return
-    this.reportedMissing.add(key)
-    this.issues.push({
-      kind: 'missing-parent',
-      name,
-      ...context,
-      detail: `parent "${name}" not found at loadOrder <= ${context.loadOrder}; treating the def as a root node`,
-    })
-  }
-
-  private pushCycle(
-    members: ReadonlySet<string>,
-    context: { modId: number; loadOrder: number; defName: string | null },
-  ): void {
-    const key = Array.from(members).sort().join('->')
-    if (this.reportedCycles.has(key)) return
-    this.reportedCycles.add(key)
-    this.issues.push({
-      kind: 'cycle',
-      name: key,
-      ...context,
-      detail: `circular inheritance: ${key}; nodes fall back to their raw definitions`,
-    })
-  }
-}
-
-function bestCandidate(candidates: Candidate[], limit: number): Candidate | undefined {
-  let best: Candidate | undefined
-  for (const candidate of candidates) {
-    if (candidate.loadOrder > limit) break
-    best = candidate
-  }
-  return best
-}
 
 // #region Merge (game: RecursiveNodeCopyOverwriteElements)
 

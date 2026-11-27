@@ -1,9 +1,9 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
-import { searchDefs, searchDefsImpl } from '../../src/tools/search-defs'
+import { searchDefs } from '../../src/tools/search-defs'
 import { ensureSchema } from '../../src/db/schema'
 import { replaceMods, type ModInsertRow } from '../../src/repositories/mods-repo'
-import { replaceDefs } from '../../src/repositories/defs-repo'
+import { insertRawDefs, insertFinalDefs } from '../../src/repositories/defs-repo'
 
 let db: Database
 
@@ -35,17 +35,15 @@ beforeAll(() => {
     mod('vanillaexpanded.framework', 2, 'workshop'),
   ])
 
-  replaceDefs(db, [
+  const rows = [
     {
       defName: 'RelicInertCup',
       defType: 'ThingDef',
       modId: 1,
       loadOrder: 0,
       label: 'chalice',
-      filePath: null,
-      mayRequire: null,
+      filePath: 'Defs/Core/Things.xml',
       rawPayload: '{}',
-      mergedPayload: '{}',
     },
     {
       defName: 'TestGun',
@@ -53,10 +51,8 @@ beforeAll(() => {
       modId: 1,
       loadOrder: 0,
       label: 'test gun',
-      filePath: null,
-      mayRequire: null,
+      filePath: 'Defs/Core/Things.xml',
       rawPayload: '{}',
-      mergedPayload: '{}',
     },
     {
       defName: 'TestGunJob',
@@ -64,10 +60,8 @@ beforeAll(() => {
       modId: 1,
       loadOrder: 0,
       label: 'test gun job',
-      filePath: null,
-      mayRequire: null,
+      filePath: 'Defs/Core/Things.xml',
       rawPayload: '{}',
-      mergedPayload: '{}',
     },
     // same def in a community mod: overrides the vanilla one (higher loadOrder)
     {
@@ -76,12 +70,14 @@ beforeAll(() => {
       modId: 2,
       loadOrder: 3,
       label: 'patched gun',
-      filePath: null,
-      mayRequire: null,
+      filePath: 'Mods/mehni.pickupandhaul/Defs/Guns.xml',
       rawPayload: '{}',
-      mergedPayload: '{}',
     },
-  ])
+  ]
+  insertRawDefs(db, rows)
+  insertFinalDefs(db, rows.filter(row => row.defName !== 'TestGun' || row.modId === 2).map(row => ({
+    ...row, payload: row.rawPayload, changedBy: [],
+  })))
 })
 
 afterAll(() => db.close())
@@ -95,7 +91,7 @@ describe('search-defs', () => {
   })
 
   test('filters results by Def type', () => {
-    const result = searchDefsImpl(db, 'Gun', 'ThingDef', undefined, 10)
+    const result = searchDefs(db, 'Gun', 'ThingDef', undefined, 10).structuredContent
 
     expect(result.results).toHaveLength(1)
     expect(result.results[0]!.defName).toBe('TestGun')
@@ -104,7 +100,7 @@ describe('search-defs', () => {
   test('shows effective def with override count in mod-enabled profiles', () => {
     const text = searchDefs(db, 'TestGun', undefined, undefined, 10).content[0].text
 
-    expect(text).toContain('[mehni.pickupandhaul] [ThingDef] TestGun (label: "patched gun") (+1 overridden)')
+    expect(text).toContain('[mehni.pickupandhaul] [ThingDef] TestGun (label: "patched gun") (2 source versions)')
   })
 
   test('dup=all returns every mod version without the override marker', () => {
@@ -113,11 +109,11 @@ describe('search-defs', () => {
 
     expect(text).toContain('[ludeon.rimworld] [ThingDef] TestGun')
     expect(text).toContain('[mehni.pickupandhaul] [ThingDef] TestGun (label: "patched gun")')
-    expect(text).not.toContain('overridden)')
+    expect(text).not.toContain('source versions)')
   })
 
   test('filters results by mod packageId', () => {
-    const result = searchDefsImpl(db, 'Gun', undefined, 'mehni.pickupandhaul', 10)
+    const result = searchDefs(db, 'Gun', undefined, 'mehni.pickupandhaul', 10).structuredContent
 
     expect(result.results).toHaveLength(1)
     expect(result.results[0]!.packageId).toBe('mehni.pickupandhaul')

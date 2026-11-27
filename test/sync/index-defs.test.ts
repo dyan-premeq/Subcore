@@ -1,36 +1,20 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { write } from 'bun'
 import { Database } from 'bun:sqlite'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { rebuildDefsIndex } from '../../src/scripts/index-defs'
-import { ensureSchema } from '../../src/db/schema'
-import { replaceMods, type ModInsertRow } from '../../src/repositories/mods-repo'
-import { searchDefsEffective, getDefDetailsRows } from '../../src/repositories/defs-repo'
+import { syncProfile } from '../../src/sync/profile'
+import { searchDefRows, getDefDetailsRows } from '../../src/repositories/defs-repo'
 import { rmTemp } from '../helpers/fs'
 
 let tempRoot: string
-
-function mod(packageId: string, loadOrder: number, dataCategory: string | null = null): ModInsertRow {
-  return {
-    packageId,
-    name: packageId,
-    source: loadOrder === 0 ? 'builtin' : 'workshop',
-    assetPath: loadOrder === 0 ? '' : `Mods/${packageId}`,
-    loadOrder,
-    inProfile: true,
-    activeFolders: null,
-    warnings: [],
-    dataCategory,
-  }
-}
 
 beforeAll(async () => {
   tempRoot = await mkdtemp(join(tmpdir(), 'rimsage-index-defs-'))
 
   // vanilla defs: Core category with base + vanilla version of OverrideMe
-  const defsPath = join(tempRoot, 'Defs/Core')
+  const defsPath = join(tempRoot, 'Data/Core/Defs')
   await mkdir(defsPath, { recursive: true })
   await write(
     join(defsPath, 'Things.xml'),
@@ -134,92 +118,35 @@ beforeAll(async () => {
     `,
   )
 
-  // manifest with effective sets (shadowing resolved)
-  await write(
-    join(tempRoot, 'mods-manifest.json'),
-    JSON.stringify({
-      generatedAt: new Date().toISOString(),
-      gameVersion: '1.6.4871',
-      profile: { name: 't', base: 'all-dlc', mods: ['beta.mod'], autoOrder: true },
-      mods: [
-        {
-          packageId: 'beta.mod',
-          name: 'beta',
-          source: 'workshop',
-          rootPath: '/mods/beta',
-          assetPath: 'Mods/beta.mod',
-          loadOrder: 1,
-          inProfile: true,
-          supportedVersions: ['1.6'],
-          loadFolders: {},
-          versionDirs: [],
-          dependencies: [],
-          loadAfter: [],
-          loadBefore: [],
-          incompatibleWith: [],
-          warnings: [],
-          activeFolders: ['1.6'],
-          effectiveFiles: ['1.6/Defs/PatchDefs.xml', '1.6/Defs/ZDupes.xml'],
-          shadowedFiles: ['Defs/PatchDefs.xml'],
-          issues: [],
-        },
-      ],
-      discoveredNotInProfile: [],
-    }),
-  )
-
-  // mods table (index-defs resolves modIds from it)
-  const dbPath = join(tempRoot, 'index.db')
-  const db = new Database(dbPath)
-  ensureSchema(db)
-  replaceMods(db, [mod('ludeon.rimworld', 0, 'Core'), mod('beta.mod', 1)])
-  db.close()
-
-  await rebuildDefsIndex(dbPath, join(tempRoot, 'Defs'), join(tempRoot, 'Mods'), join(tempRoot, 'mods-manifest.json'))
+  await write(join(tempRoot, 'Version.txt'), '1.6.4871')
+  await write(join(tempRoot, 'Data/Core/About/About.xml'), '<ModMetaData><packageId>ludeon.rimworld</packageId></ModMetaData>')
+  await write(join(tempRoot, 'Mods/beta.mod/About/About.xml'), '<ModMetaData><packageId>beta.mod</packageId></ModMetaData>')
+  const profilePath = join(tempRoot, 'profile.json')
+  await write(profilePath, JSON.stringify({ name: 'defs', base: 'core-only', mods: ['beta.mod'], autoOrder: false }))
+  await syncProfile({ gameRoot: tempRoot, distRoot: join(tempRoot, 'dist'), profilePath, ilspyCmd: null })
 })
 
 afterAll(async () => {
   await rmTemp(tempRoot)
 })
 
-describe('index-defs', () => {
-  test('fails loudly when the mods table is empty (run index:mods first)', async () => {
-    const empty = await mkdtemp(join(tmpdir(), 'rimsage-index-defs-empty-'))
+describe('sync XML indexing without patches', () => {
+  test('resolves inherited content in a profile with no patches and preserves the authored XML', () => {
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
-      const dbPath = join(empty, 'index.db')
-      const db = new Database(dbPath)
-      ensureSchema(db)
-      db.close()
-
-      expect(rebuildDefsIndex(dbPath, join(empty, 'Defs'))).rejects.toThrow('index:mods')
-    } finally {
-      await rmTemp(empty)
-    }
-  })
-
-  test('builds raw and merged payloads for inherited defs', async () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
-    try {
-      const rows = db
-        .query<{ rawPayload: string; mergedPayload: string }, { $name: string }>(
-          'SELECT rawPayload, mergedPayload FROM defs WHERE defName = $name',
-        )
-        .all({ $name: 'OverrideMe' })
-
-      // both versions kept; the vanilla row's raw payload stays as authored
-      const vanilla = JSON.parse(rows.find(r => !r.mergedPayload.includes('beta gun'))!.rawPayload)
-      expect(vanilla.statBases).toBeUndefined()
-
-      // merged inheritance resolved through the abstract parent
-      const merged = getDefDetailsRows(db, 'OverrideMe', 'ThingDef', { view: 'merged' })
-      expect(JSON.parse(merged[0]!.payload).statBases.MaxHitPoints).toBe(100)
+      const raw = getDefDetailsRows(db, 'OverrideMe', 'ThingDef', { view: 'raw', dup: 'all' })
+      expect(raw).toHaveLength(2)
+      expect(JSON.parse(raw[0].payload).statBases).toBeUndefined()
+      const [final] = getDefDetailsRows(db, 'OverrideMe', 'ThingDef')
+      expect(JSON.parse(final.payload).statBases.MaxHitPoints).toBe(100)
+      expect(JSON.parse(final.changedBy!)).toEqual([])
     } finally {
       db.close()
     }
   })
 
   test('keeps both versions of an overridden def (no INSERT OR REPLACE)', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const rows = db
         .query<
@@ -238,7 +165,7 @@ describe('index-defs', () => {
   })
 
   test('same-mod duplicate def keeps the first file (game AddAllInMods)', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const dupes = db
         .query<{ filePath: string; label: string | null }, { $name: string }>(
@@ -262,9 +189,9 @@ describe('index-defs', () => {
   })
 
   test('effective search returns the highest loadOrder row with override count', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
-      const rows = searchDefsEffective(db, 'OverrideMe', undefined, undefined, 10)
+      const rows = searchDefRows(db, 'OverrideMe', undefined, undefined, 10)
       expect(rows).toHaveLength(1)
       expect(rows[0]!.packageId).toBe('beta.mod')
       expect(rows[0]!.versions).toBe(2)
@@ -274,7 +201,7 @@ describe('index-defs', () => {
   })
 
   test('indexes only effective files, with dist-relative paths', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const shadowed = db
         .query<{ defName: string }, { $name: string }>(
@@ -295,7 +222,7 @@ describe('index-defs', () => {
   })
 
   test('skips defs whose MayRequire is unsatisfied in the profile (game: not loaded)', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const skipped = db
         .query<{ defName: string }, { $name: string }>(
@@ -309,61 +236,24 @@ describe('index-defs', () => {
   })
 
   test('missing-parent defs index as roots instead of crashing the build', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const rows = db
-        .query<{ mergedPayload: string }, { $name: string }>(
-          'SELECT mergedPayload FROM defs WHERE defName = $name',
+        .query<{ payload: string }, { $name: string }>(
+          'SELECT payload FROM final_defs WHERE defName = $name',
         )
         .all({ $name: 'Orphan' })
       expect(rows).toHaveLength(1)
-      const merged = JSON.parse(rows[0]!.mergedPayload)
-      expect(merged.label).toBe('missing parent must not crash the build')
-      expect(merged['@_ParentName']).toBeUndefined()
-    } finally {
-      db.close()
-    }
-  })
-
-  test('populates def_names with the @Name registry', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
-    try {
-      const rows = db
-        .query<
-          { name: string; modId: number; loadOrder: number; defType: string; defName: string | null },
-          { $name: string }
-        >('SELECT * FROM def_names WHERE name = $name')
-        .all({ $name: 'GunBase' })
-      expect(rows).toEqual([
-        { name: 'GunBase', modId: 1, loadOrder: 0, defType: 'ThingDef', defName: null },
-      ])
-    } finally {
-      db.close()
-    }
-  })
-
-  test('def_names keeps one row per (name, mod) registration across mods', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
-    try {
-      const rows = db
-        .query<
-          { name: string; modId: number; loadOrder: number },
-          { $name: string }
-        >(
-          'SELECT name, modId, loadOrder FROM def_names WHERE name = $name ORDER BY loadOrder',
-        )
-        .all({ $name: 'SharedBase' })
-      expect(rows).toEqual([
-        { name: 'SharedBase', modId: 1, loadOrder: 0 },
-        { name: 'SharedBase', modId: 2, loadOrder: 1 },
-      ])
+      const final = JSON.parse(rows[0]!.payload)
+      expect(final.label).toBe('missing parent must not crash the build')
+      expect(final['@_ParentName']).toBeUndefined()
     } finally {
       db.close()
     }
   })
 
   test('skips dist mod dirs with no manifest entry (manifest is the source of truth)', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const rows = db
         .query<{ defName: string }, { $name: string }>(
@@ -377,13 +267,13 @@ describe('index-defs', () => {
   })
 
   test('namespace-qualified def tags index with verbatim defType and cross-tag inheritance', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
       const rows = db
         .query<
-          { defType: string; rawPayload: string; mergedPayload: string },
+          { defType: string; rawPayload: string; payload: string },
           { $name: string }
-        >('SELECT defType, rawPayload, mergedPayload FROM defs WHERE defName = $name')
+        >('SELECT d.defType, d.rawPayload, f.payload FROM defs d JOIN final_defs f USING(defName,defType) WHERE d.defName = $name')
         .all({ $name: 'TestAlienRace' })
       expect(rows).toHaveLength(1)
       // defType is the literal XML tag (game: GetTypeInAnyAssembly(node.Name))
@@ -393,32 +283,30 @@ describe('index-defs', () => {
       const raw = JSON.parse(rows[0]!.rawPayload)
       expect(raw.statBases).toBeUndefined()
 
-      // merged: inherits from the ThingDef @Name template across tags
+      // The final Def inherits from the ThingDef @Name template across tags
       // (registry is keyed by @Name only, game XmlInheritance.GetBestParentFor)
-      const merged = JSON.parse(rows[0]!.mergedPayload)
-      expect(merged.statBases.MaxHitPoints).toBe(100)
-      expect(merged.label).toBe('namespace def inheriting across tags')
-      expect(merged['@_ParentName']).toBeUndefined()
+      const final = JSON.parse(rows[0]!.payload)
+      expect(final.statBases.MaxHitPoints).toBe(100)
+      expect(final.label).toBe('namespace def inheriting across tags')
+      expect(final['@_ParentName']).toBeUndefined()
 
       // reachable through the repo API with the namespace defType
-      const details = getDefDetailsRows(db, 'TestAlienRace', 'AlienRace.ThingDef_AlienRace', {
-        view: 'merged',
-      })
+      const details = getDefDetailsRows(db, 'TestAlienRace', 'AlienRace.ThingDef_AlienRace')
       expect(details).toHaveLength(1)
     } finally {
       db.close()
     }
   })
 
-  test('merged inheritance works across the load-order-sorted corpus', () => {
-    const db = new Database(join(tempRoot, 'index.db'), { readonly: true })
+  test('resolves inheritance across the load-order-sorted corpus', () => {
+    const db = new Database(join(tempRoot, 'dist/index.db'), { readonly: true })
     try {
-      const rows = getDefDetailsRows(db, 'OverrideMe', 'ThingDef', { view: 'merged' })
+      const rows = getDefDetailsRows(db, 'OverrideMe', 'ThingDef')
       expect(rows).toHaveLength(1)
-      const merged = JSON.parse(rows[0]!.payload)
+      const final = JSON.parse(rows[0]!.payload)
       // statBases inherited from the abstract parent defined in Core
-      expect(merged.statBases.MaxHitPoints).toBe(100)
-      expect(merged.label).toBe('beta gun (overridden)')
+      expect(final.statBases.MaxHitPoints).toBe(100)
+      expect(final.label).toBe('beta gun (overridden)')
     } finally {
       db.close()
     }

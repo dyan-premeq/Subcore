@@ -6,8 +6,11 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { searchSource, searchSourceImpl } from '../../src/tools/search-source'
 import { ensureSchema } from '../../src/db/schema'
-import { indexSourceFiles } from '../../src/scripts/index-source'
+import { indexSourceFiles } from '../../src/sync/source-index'
 import { PathSandbox } from '../../src/utils/path-sandbox'
+
+const indexFixture = (db: Database, dir: string) =>
+  indexSourceFiles(db, [{ dir, prefix: '' }], [], true)
 
 describe('search-source', () => {
   let testDir: string
@@ -19,7 +22,7 @@ describe('search-source', () => {
     sandbox = new PathSandbox(testDir)
     db = new Database(':memory:')
     ensureSchema(db)
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
   })
 
   afterEach(async () => {
@@ -29,7 +32,7 @@ describe('search-source', () => {
 
   test('supports case-sensitive and case-insensitive searches', async () => {
     await write(join(testDir, 'test.ts'), 'Hello\nhello')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const insensitive = await searchSourceImpl(db, sandbox, 'hello')
     const sensitive = await searchSourceImpl(db, sandbox, 'hello', true)
@@ -43,7 +46,7 @@ describe('search-source', () => {
   test('filters results by file pattern', async () => {
     await write(join(testDir, 'test.ts'), 'needle')
     await write(join(testDir, 'test.js'), 'needle')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const result = await searchSourceImpl(db, sandbox, 'needle', false, '*.ts')
 
@@ -53,7 +56,7 @@ describe('search-source', () => {
 
   test('returns an empty-result message echoing the query and scope', async () => {
     await write(join(testDir, 'test.ts'), 'content')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const text = (await searchSource(db, sandbox, 'missing')).content[0].text
 
@@ -62,7 +65,7 @@ describe('search-source', () => {
 
   test('empty result echoes file_pattern without the glob note for a bare pattern', async () => {
     await write(join(testDir, 'test.ts'), 'content')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const text = (await searchSource(db, sandbox, 'missing', false, '*.ts')).content[0]
       .text as string
@@ -91,7 +94,7 @@ describe('search-source', () => {
   test('limits output by result count', async () => {
     const content = Array.from({ length: 450 }, (_, i) => `hit ${i}`).join('\n')
     await write(join(testDir, 'many.txt'), content)
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const text = (await searchSource(db, sandbox, 'hit')).content[0].text
 
@@ -101,7 +104,7 @@ describe('search-source', () => {
   test('a smaller limit caps result lines and the truncation hint reports it', async () => {
     const content = Array.from({ length: 450 }, (_, i) => `hit ${i}`).join('\n')
     await write(join(testDir, 'many.txt'), content)
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const text = (
       await searchSource(db, sandbox, 'hit', false, undefined, { limit: 30 })
@@ -115,7 +118,7 @@ describe('search-source', () => {
 
   test('limits output by byte size', async () => {
     await write(join(testDir, 'large.txt'), 'x'.repeat(120 * 1024))
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const text = (await searchSource(db, sandbox, 'x')).content[0].text
     const output = text.split('\n\n[TRUNCATED]')[0]
@@ -128,14 +131,14 @@ describe('search-source', () => {
 
   test('propagates invalid regular expressions', async () => {
     await write(join(testDir, 'test.ts'), 'hello')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     expect(searchSource(db, sandbox, '[abc')).rejects.toThrow()
   })
 
   test('FTS path matches a fragment inside one token; case-sensitive query misses', async () => {
     await write(join(testDir, 'Defs', 'Races.xml'), '<alienrefugeekinds>2</alienrefugeekinds>')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const hit = await searchSourceImpl(db, sandbox, 'refugee')
     expect(hit.output).toContain('alienrefugeekinds')
@@ -146,7 +149,7 @@ describe('search-source', () => {
 
   test('a plain identifier (FTS path) and its regex equivalent (rg path) agree line by line', async () => {
     await write(join(testDir, 'Defs', 'a.txt'), 'hello world\nnope\nsay HELLO\n')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     // compared after the wrapper's heading normalization: Windows rg emits
     // backslash separators, the FTS path emits posix
@@ -161,7 +164,7 @@ describe('search-source', () => {
   test('FTS path stops reading files once the output passes 100KB', async () => {
     await write(join(testDir, 'big1.txt'), 'x'.repeat(60 * 1024))
     await write(join(testDir, 'big2.txt'), 'x'.repeat(60 * 1024))
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     const text = (await searchSource(db, sandbox, 'x')).content[0].text as string
 
@@ -183,7 +186,7 @@ describe('search-source scope', () => {
     await write(join(testDir, 'Mods/m1/Defs/shadowed.xml'), 'target_mod_shadowed')
     db = new Database(':memory:')
     ensureSchema(db)
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
   })
 
   afterEach(async () => {
@@ -193,7 +196,7 @@ describe('search-source scope', () => {
 
   test('scope=vanilla searches only game Defs/Patches/Source', async () => {
     await write(join(testDir, 'Patches', 'vanilla_patch.xml'), 'target_vanilla_patch')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
     const result = await searchSourceImpl(db, sandbox, 'target_', false, undefined, {
       scope: 'vanilla',
     })
@@ -354,7 +357,7 @@ describe('search-source scope', () => {
       await write(join(testDir, 'Mods/m1', folder, 'Source', name + '.cs'), 'needle')
     }
     await write(join(testDir, 'Mods/m1/1.7/Defs/Other.xml'), 'needle')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
     manifest.mods[0].activeFolders = ['1.7', '1.6/Released']
     for (const query of ['needle', 'need(le)']) {
       const result = await searchSourceImpl(db, sandbox, query, false, '*.cs', {
@@ -378,7 +381,7 @@ describe('search-source scope', () => {
     await write(join(testDir, 'Mods/m1/1.6/Source/Util.cs'), 'target_cs')
     await write(join(testDir, 'Mods/m1/1.6/Defs/Deep.xml'), 'target_cs')
     await write(join(testDir, 'Defs/nested/Vanilla.xml'), 'target_xml')
-    await indexSourceFiles(db, testDir)
+    await indexFixture(db, testDir)
 
     // no '/' in the pattern: rg matches it against the basename only, so the
     // in-scope Deep.xml is excluded despite matching the query

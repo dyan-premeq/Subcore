@@ -4,7 +4,7 @@ import { write } from 'bun'
 import { mkdir, mkdtemp } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
-import { indexSourceFiles, rebuildSourceIndex } from '../../src/scripts/index-source'
+import { indexSourceFiles } from '../../src/sync/source-index'
 import {
   findFilesContaining,
   findFilesContainingFragment,
@@ -41,7 +41,7 @@ async function seedAssets(assetsRoot: string) {
   await write(join(assetsRoot, 'Mods/X/Assemblies/x.dll'), new Uint8Array([0x4d, 0x5a, 0x00, 0x01]))
 }
 
-describe('index-source script', () => {
+describe('source index', () => {
   afterEach(async () => {
     for (const dir of tempDirs.splice(0)) {
       await rmTemp(dir)
@@ -58,7 +58,7 @@ describe('index-source script', () => {
     try {
       ensureSchema(db)
 
-      expect(await indexSourceFiles(db, assetsRoot)).toBe(3)
+      expect(await indexSourceFiles(db, [{ dir: assetsRoot, prefix: '' }], [], true)).toBe(3)
 
       const paths = db.query<{ path: string }, []>('SELECT path FROM source_files').all()
         .map(row => row.path)
@@ -85,23 +85,7 @@ describe('index-source script', () => {
       ])
 
       // idempotent rebuild: no duplication
-      expect(await indexSourceFiles(db, assetsRoot)).toBe(3)
-      expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM source_files').get()!.n).toBe(3)
-    } finally {
-      db.close()
-    }
-  })
-
-  test('rebuildSourceIndex runs the file-path variant end to end', async () => {
-    const tempRoot = await makeTempDir()
-    const assetsRoot = join(tempRoot, 'assets')
-    const dbPath = join(tempRoot, 'index.db')
-    await seedAssets(assetsRoot)
-
-    await rebuildSourceIndex(dbPath, assetsRoot)
-
-    const db = new Database(dbPath, { readonly: true })
-    try {
+      expect(await indexSourceFiles(db, [{ dir: assetsRoot, prefix: '' }], [], true)).toBe(3)
       expect(db.query<{ n: number }, []>('SELECT COUNT(*) AS n FROM source_files').get()!.n).toBe(3)
     } finally {
       db.close()
@@ -118,7 +102,7 @@ describe('index-source script', () => {
     const db = new Database(join(tempRoot, 'index.db'))
     try {
       ensureSchema(db)
-      await indexSourceFiles(db, assetsRoot)
+      await indexSourceFiles(db, [{ dir: assetsRoot, prefix: '' }], [], true)
 
       // substring of a single token: rg substring semantics preserved
       expect(findFilesContainingFragment(db, 'refugee')).toEqual(['Defs/race.xml'])

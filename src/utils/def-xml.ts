@@ -1,28 +1,22 @@
 import type { Def } from '../types'
-import { isMayRequireSatisfied } from './def-resolver'
 import type { XmlConditions } from './xml-conditions'
 import { parser } from './xml-utils'
 
-/** The raw and post-patch XML passes use the same top-level Def load conditions. */
-export function parseDefNodes(xml: string, active: ReadonlySet<string>, conditions?: XmlConditions) {
+/** Parse top-level Def payloads and collect conditions even for dormant nodes. */
+export function parseDefNodes(xml: string, conditions: XmlConditions) {
   const nodes: { def: Def; defType: string }[] = []
-  let skipped = 0
   const root = parser.parse(xml).Defs as Record<string, unknown> | undefined
   if (root) {
-    if (conditions) collectRequirements(root, conditions)
+    collectRequirements(root, conditions)
     for (const [defType, values] of Object.entries(root)) {
       if (!Array.isArray(values)) continue
       for (const def of values as Def[]) {
         if (!def || typeof def !== 'object') continue
-        if (isMayRequireSatisfied(def['@_MayRequire'], def['@_MayRequireAnyOf'], active)) {
-          nodes.push({ def: Object.assign({ defType }, def), defType })
-        } else {
-          skipped++
-        }
+        nodes.push({ def, defType })
       }
     }
   }
-  return { nodes, skipped }
+  return nodes
 }
 
 function collectRequirements(node: object, conditions: XmlConditions) {

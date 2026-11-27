@@ -1,12 +1,12 @@
 import { afterEach, describe, expect, test } from 'bun:test'
 import { Database } from 'bun:sqlite'
 import { write } from 'bun'
-import { mkdir, mkdtemp, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp } from 'node:fs/promises'
 import { join } from 'node:path'
 import { tmpdir } from 'node:os'
 import { findCsharpTypes } from '../../src/repositories/csharp-repo'
 import { readCsharpSymbolImpl } from '../../src/tools/read-csharp-symbol'
-import { rebuildCsharpIndex } from '../../src/scripts/index-csharp'
+import { indexCsharp } from '../../src/sync/csharp-index'
 import { ensureSchema } from '../../src/db/schema'
 import { replaceMods, type ModInsertRow } from '../../src/repositories/mods-repo'
 import { rmTemp } from '../helpers/fs'
@@ -44,7 +44,17 @@ function seedMod(dbPath: string, packageId: string, assetPath: string): number {
   }
 }
 
-describe('index-csharp script', () => {
+async function indexDirectories(dbPath: string, root: string, ...prefixes: string[]) {
+  const db = new Database(dbPath)
+  try {
+    ensureSchema(db)
+    await indexCsharp(db, prefixes.map(prefix => ({ prefix, dir: join(root, prefix) })), [], true)
+  } finally {
+    db.close()
+  }
+}
+
+describe('C# index', () => {
   afterEach(async () => {
     for (const dir of tempDirs.splice(0)) {
       await rmTemp(dir)
@@ -75,7 +85,7 @@ describe('index-csharp script', () => {
     )
 
     const modId = seedMod(dbPath, 'test.mod', 'Mods/test.mod')
-    await rebuildCsharpIndex(dbPath, assetsRoot)
+    await indexDirectories(dbPath, assetsRoot, 'Source', 'Mods/test.mod')
 
     const db = new Database(dbPath, { readonly: true })
     try {
@@ -104,7 +114,7 @@ describe('index-csharp script', () => {
       'public record Foo(int X);', 'internal record class Other {}',
     ]
     await write(join(dir, 'Source/UnityStubs/Types.cs'), lines.join('\n'))
-    await rebuildCsharpIndex(dbPath, dir)
+    await indexDirectories(dbPath, dir, 'Source')
     const db = new Database(dbPath)
     try {
       for (const name of ['SpanView', 'Local', 'Label', 'Value', 'Foo', 'Other']) {
@@ -135,7 +145,7 @@ describe('index-csharp script', () => {
     )
 
     const modId = seedMod(dbPath, 'test.mod', 'Mods/test.mod')
-    await rebuildCsharpIndex(dbPath, assetsRoot)
+    await indexDirectories(dbPath, assetsRoot, 'Source', 'Mods/test.mod')
 
     const db = new Database(dbPath, { readonly: true })
     try {
@@ -168,7 +178,7 @@ describe('index-csharp script', () => {
     ensureSchema(db)
     db.close()
 
-    await expect(rebuildCsharpIndex(dbPath, assetsRoot)).rejects.toThrow(
+    await expect(indexDirectories(dbPath, assetsRoot, 'Mods/ghost.mod')).rejects.toThrow(
       /unknown mod dir 'ghost.mod'/,
     )
   })

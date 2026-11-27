@@ -1,14 +1,13 @@
 import { beforeAll, afterAll, describe, expect, test } from 'bun:test'
-import { mkdtemp, writeFile, rm } from 'node:fs/promises'
+import { mkdtemp, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import {
   PatchEvaluator,
-  normalizeXpath,
-  PATCH_DEF_LOAD_ORDER,
   type PatchOpRecord,
   type PatchOpStatus,
 } from '../../src/utils/patch-evaluator'
+import { parser } from '../../src/utils/xml-utils'
 import { rmTemp } from '../helpers/fs'
 
 let tempDir: string
@@ -25,20 +24,27 @@ afterAll(async () => {
 
 interface Harness {
   records: PatchOpRecord[]
-  groups: ReturnType<PatchEvaluator['serialize']>['defGroups']
-  changedBy: Map<string, number[]>
+  nodes: ReturnType<typeof snapshot>
   stats: Record<PatchOpStatus, number>
+}
+
+function snapshot(evaluator: PatchEvaluator) {
+  return [...evaluator.serialize()]
 }
 
 async function run(
   defs: string,
   patches: string[],
   activeModNames: string[] = ['Core'],
+  activePackageIds?: string[],
 ): Promise<Harness> {
   const defsPath = join(tempDir, 'defs.xml')
   await writeFile(defsPath, defs)
 
-  const evaluator = new PatchEvaluator({ activeModNames: new Set(activeModNames) })
+  const evaluator = new PatchEvaluator({
+    activeModNames: new Set(activeModNames),
+    activePackageIds: activePackageIds ? new Set(activePackageIds.map(id => id.toLowerCase())) : undefined,
+  })
   try {
     await evaluator.buildTree([
       { absPath: defsPath, filePath: 'Core/Defs/Things.xml', modId: 1, loadOrder: 0 },
@@ -53,22 +59,16 @@ async function run(
       ])
     }
 
-    const { defGroups: groups, changedBy } = evaluator.serialize()
+    const nodes = snapshot(evaluator)
     const stats = evaluator.stats()
-    return { records: evaluator.opRecords, groups, changedBy, stats }
+    return { records: evaluator.opRecords, nodes, stats }
   } finally {
     evaluator.dispose()
   }
 }
 
-/** Parses a group's <Defs> XML into fast-xml-parser objects. */
-function parseGroup(harness: Harness, filePath?: string) {
-  const parser = require('../../src/utils/xml-utils').parser
-  const group = filePath
-    ? harness.groups.find(g => g.filePath === filePath)
-    : harness.groups[0]
-  if (!group) throw new Error(`group not found: ${filePath ?? '(first)'}`)
-  return parser.parse(group.xml).Defs as Record<string, any[]>
+function parseGroup(harness: Harness) {
+  return parser.parse('<Defs>' + harness.nodes.map(node => node.xml).join('') + '</Defs>').Defs as Record<string, any[]>
 }
 
 function record(harness: Harness, opClass: string): PatchOpRecord {
@@ -89,8 +89,8 @@ describe('patch-evaluator: tree building', () => {
       `<Defs><ThingDef><defName>A</defName><v>1</v></ThingDef></Defs>`,
       [],
     )
-    expect(h.groups[0]!.defNames).toEqual(['A'])
-    expect(h.groups).toHaveLength(1)
+    expect(parseGroup(h).ThingDef[0].defName).toBe('A')
+    expect(h.nodes).toHaveLength(1)
   })
 
   test('skips unparseable files with a warning instead of throwing', async () => {
@@ -99,7 +99,7 @@ describe('patch-evaluator: tree building', () => {
       await evaluator.buildTree([
         { absPath: join(tempDir, 'nope.xml'), filePath: 'x/y.xml', modId: 1, loadOrder: 0 },
       ])
-      expect(evaluator.serialize().defGroups).toHaveLength(0)
+      expect(snapshot(evaluator)).toHaveLength(0)
     } finally {
       evaluator.dispose()
     }
@@ -142,8 +142,10 @@ describe('patch-evaluator: add', () => {
       defs,
       [operation('PatchOperationAdd', `<xpath>/Defs</xpath><value><ThingDef><defName>New</defName></ThingDef></value>`)],
     )
-    const patchGroup = h.groups.find(g => g.loadOrder === PATCH_DEF_LOAD_ORDER)
-    expect(patchGroup?.defNames).toContain('New')
+    const patchGroup = h.nodes.find(node => node.patchAdded)
+    expect(patchGroup?.xml).toContain('<defName>New</defName>')
+    expect(patchGroup?.changedBy).toEqual([2])
+    expect(h.records[0].targetDefs).toEqual(['New'])
     expect(patchGroup?.modId).toBe(2)
   })
 })
@@ -350,11 +352,11 @@ describe('patch-evaluator: success modifier & class resolution', () => {
 describe('patch-evaluator: bookkeeping', () => {
   const defs = `<Defs><ThingDef><defName>Pawn</defName><comps/></ThingDef></Defs>`
 
-  test('changedBy maps defName to patch modIds; unpatched defs are absent', async () => {
+  test('keeps direct patch modIds on the selected node', async () => {
     const h = await run(defs, [
       operation('PatchOperationAdd', `<xpath>Defs/ThingDef[defName="Pawn"]/comps</xpath><value><li><compClass>X</compClass></li></value>`),
     ])
-    expect(h.changedBy.get('Pawn')).toEqual([2])
+    expect(h.nodes[0].changedBy).toEqual([2])
   })
 
   test('invalid xpath records error instead of throwing', async () => {
@@ -371,7 +373,7 @@ describe('patch-evaluator: bookkeeping', () => {
   })
 })
 
-describe('patch-evaluator: collectPatchMetadata (--skip-patches)', () => {
+describe('patch-evaluator: collectPatchMetadata (static audit)', () => {
   test('records metadata without applying anything', async () => {
     const defsPath = join(tempDir, 'meta-defs.xml')
     const patchPath = join(tempDir, 'meta-patch.xml')
@@ -390,8 +392,7 @@ describe('patch-evaluator: collectPatchMetadata (--skip-patches)', () => {
         status: 'not-evaluated',
         targetDefs: [],
       })
-      const { defGroups } = evaluator.serialize()
-      expect(defGroups[0]!.defNames).toEqual(['T']) // untouched tree
+      expect(snapshot(evaluator)[0]!.xml).toContain('<defName>T</defName>') // untouched tree
     } finally {
       evaluator.dispose()
     }
@@ -519,18 +520,49 @@ describe('patch-evaluator: XPath 1.0 fidelity (RimWorld .NET parity)', () => {
       ],
     )
     expect(h.records.map(r => r.status)).toEqual(['applied', 'applied'])
-    expect(h.groups.find(g => g.loadOrder === 0)?.defNames).toEqual(['Keep'])
-    const patchGroup = h.groups.find(g => g.loadOrder === PATCH_DEF_LOAD_ORDER)
-    expect(patchGroup?.defNames).toEqual(['NewDef'])
+    expect(h.nodes.filter(node => !node.patchAdded).map(node => node.xml)).toEqual([expect.stringContaining('<defName>Keep</defName>')])
+    const patchGroup = h.nodes.find(node => node.patchAdded)
+    expect(patchGroup?.xml).toContain('<defName>NewDef</defName>')
   })
-})
 
-describe('normalizeXpath', () => {
-  test('trims, collapses whitespace and unifies predicate quotes', () => {
-    expect(normalizeXpath('  Defs/ThingDef[ defName = "T" ]  ')).toBe("Defs/ThingDef[ defName = 'T' ]")
-    expect(normalizeXpath('Defs\n  /ThingDef')).toBe('Defs /ThingDef')
-  })
-  test('does not case-fold (xpath is case-sensitive)', () => {
-    expect(normalizeXpath('Defs/ThingDef')).toBe('Defs/ThingDef')
+  test('drops ListFromXml li operations whose MayRequire or MayRequireAnyOf is unsatisfied', async () => {
+    const h = await run(
+      `<Defs><ThingDef><defName>Gun_A</defName><tags/></ThingDef></Defs>`,
+      [
+        `<Patch>
+          <Operation Class="PatchOperationSequence">
+            <operations>
+              <li Class="PatchOperationTest" MayRequire="Missing.Mod"><xpath>Defs/ThingDef[defName="Nope"]</xpath></li>
+              <li Class="PatchOperationAdd" MayRequire="Missing.Mod"><xpath>Defs/ThingDef[defName="Gun_A"]/tags</xpath><value><li>dropped</li></value></li>
+              <li Class="PatchOperationAdd" MayRequireAnyOf="Missing.Mod,Ludeon.RimWorld"><xpath>Defs/ThingDef[defName="Gun_A"]/tags</xpath><value><li>kept</li></value></li>
+            </operations>
+          </Operation>
+          <Operation Class="PatchOperationSequence">
+            <operations>
+              <li Class="PatchOperationTest"><xpath>Defs/ThingDef[defName="Nope"]</xpath></li>
+              <li Class="PatchOperationAdd" MayRequire="Missing.Mod"><xpath>Defs/ThingDef[defName="Gun_A"]/tags</xpath><value><li>neverSkipped</li></value></li>
+              <li Class="PatchOperationAdd"><xpath>Defs/ThingDef[defName="Gun_A"]/tags</xpath><value><li>skippedActive</li></value></li>
+            </operations>
+          </Operation>
+          <Operation Class="PatchOperationFindMod">
+            <mods><li MayRequire="Missing.Mod">Core</li></mods>
+            <match Class="PatchOperationAdd"><xpath>Defs/ThingDef[defName="Gun_A"]/tags</xpath><value><li>findModHit</li></value></match>
+          </Operation>
+        </Patch>`,
+      ],
+      ['Core'],
+      ['ludeon.rimworld'],
+    )
+
+    expect(h.records.map(r => [r.opClass, r.status])).toEqual([
+      ['patchoperationsequence', 'applied'],
+      ['patchoperationadd', 'applied'],
+      ['patchoperationsequence', 'failed'],
+      ['patchoperationtest', 'no-match'],
+      ['patchoperationadd', 'skipped'],
+      ['patchoperationfindmod', 'applied'],
+    ])
+    const gunA = parseGroup(h).ThingDef[0]
+    expect(gunA.tags).toEqual({ li: ['kept'] })
   })
 })

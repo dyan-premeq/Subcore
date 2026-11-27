@@ -3,7 +3,8 @@ import { z } from 'zod'
 import type { ModSource, ModsRow } from '../types'
 import { textResponse } from '../utils/mcp-response'
 import { listProfileMods } from '../repositories/mods-repo'
-import { parseJsonArray } from '../utils/json'
+
+const parseList = (json: string | null): string[] => (json ? JSON.parse(json) : [])
 
 const DETAIL_PAGE_SIZE = 20
 
@@ -44,8 +45,7 @@ export function listMods(
   if (rows.length === 0) {
     return {
       ...textResponse(
-        'No mods found. Vanilla-only builds have no mods table entries unless ' +
-          'import-mods has been run (base packages appear after `bun run build`).',
+        'No mods found. Run bun run sync to index the development profile.',
       ),
       structuredContent: { total: 0, results: [] },
     }
@@ -122,7 +122,7 @@ function foldSource(source: ModSource): 'official' | 'mod' {
 function overviewLine(row: ModsRow): string {
   const order = row.loadOrder >= 0 ? String(row.loadOrder) : '-'
   const name = row.name ?? '(unnamed)'
-  const warnings = parseJsonArray(row.warnings ?? '[]', String)
+  const warnings = parseList(row.warnings)
   const warn = warnings.length > 0 ? ` ⚠${warnings.length}` : ''
   return `[${order}] ${row.packageId} — ${name} (${foldSource(row.source)})${warn}`
 }
@@ -130,12 +130,12 @@ function overviewLine(row: ModsRow): string {
 function detailLines(row: ModsRow): string[] {
   const lines = [overviewLine(row)]
 
-  const folders = parseJsonArray(row.activeFolders ?? '[]', String)
+  const folders = parseList(row.activeFolders)
   if (folders.length > 0) lines.push(`  folders: ${folders.join(', ')}`)
 
   if (row.assetPath) lines.push(`  assets: ${row.assetPath}`)
 
-  const warnings = parseJsonArray(row.warnings ?? '[]', String)
+  const warnings = parseList(row.warnings)
   if (warnings.length > 0) {
     lines.push('  warnings:')
     for (const warning of warnings) lines.push(`    - ${warning}`)
@@ -150,8 +150,8 @@ function fullRow(row: ModsRow) {
     name: row.name,
     source: foldSource(row.source),
     loadOrder: row.loadOrder,
-    activeFolders: parseJsonArray(row.activeFolders ?? '[]', String),
-    warnings: parseJsonArray(row.warnings ?? '[]', String),
+    activeFolders: parseList(row.activeFolders),
+    warnings: parseList(row.warnings),
     assetPath: row.assetPath,
   }
 }

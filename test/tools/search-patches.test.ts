@@ -7,7 +7,7 @@ import { replacePatchOps } from '../../src/repositories/patches-repo'
 
 let db: Database
 
-function mod(packageId: string, modId: number, loadOrder: number): ModInsertRow {
+function mod(packageId: string, loadOrder: number): ModInsertRow {
   return {
     packageId,
     name: packageId,
@@ -25,8 +25,7 @@ beforeAll(() => {
   db = new Database(':memory:')
   ensureSchema(db)
 
-  // modIds are explicit so the test data stays readable
-  replaceMods(db, [mod('ludeon.rimworld', 1, 0), mod('beta.mod', 2, 1), mod('gamma.mod', 3, 2)])
+  replaceMods(db, [mod('ludeon.rimworld', 0), mod('beta.mod', 1), mod('gamma.mod', 2)])
 
   replacePatchOps(db, [
     {
@@ -35,7 +34,6 @@ beforeAll(() => {
       seq: 0,
       opClass: 'patchoperationadd',
       xpath: 'Defs/ThingDef[defName="Gun_A"]/comps',
-      xpathNorm: "Defs/ThingDef[defName='Gun_A']/comps",
       targetDefs: ['Gun_A'],
       status: 'applied',
     },
@@ -45,7 +43,6 @@ beforeAll(() => {
       seq: 0,
       opClass: 'patchoperationreplace',
       xpath: 'Defs/ThingDef[defName="Gun_AB"]',
-      xpathNorm: "Defs/ThingDef[defName='Gun_AB']",
       // prefix defName: must NOT match a search for Gun_A
       targetDefs: ['Gun_AB'],
       status: 'applied',
@@ -56,7 +53,6 @@ beforeAll(() => {
       seq: 1,
       opClass: 'patchoperationfindmod',
       xpath: null,
-      xpathNorm: null,
       targetDefs: [],
       status: 'applied',
     },
@@ -66,7 +62,6 @@ beforeAll(() => {
       seq: 0,
       opClass: 'patchoperationadd',
       xpath: 'Defs/ThingDef[defName="Gun_A"]/statBases',
-      xpathNorm: "Defs/ThingDef[defName='Gun_A']/statBases",
       targetDefs: ['Gun_A'],
       status: 'no-match',
     },
@@ -76,7 +71,6 @@ beforeAll(() => {
       seq: 1,
       opClass: 'patchoperationadd',
       xpath: 'Defs/ThingDef[defName="GunXA"]',
-      xpathNorm: "Defs/ThingDef[defName='GunXA']",
       // underscore-position difference: '_' as a LIKE wildcard would match X
       targetDefs: ['GunXA'],
       status: 'applied',
@@ -141,7 +135,7 @@ describe('search_patches', () => {
     const result = searchPatches(db, { defName: 'Unknown' })
     expect(result.structuredContent.total).toBe(0)
     expect(result.content[0]!.text).toContain('No patch operations found')
-    expect(result.content[0]!.text).toContain('--skip-patches')
+    expect(result.content[0]!.text).toContain('matched or introduced this defName')
   })
 
   test('null-xpath container ops are returned with nullable xpath', () => {
