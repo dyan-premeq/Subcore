@@ -2,7 +2,7 @@ import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync } fr
 import { basename, extname, join } from 'node:path'
 import type { ModInfo } from '../types'
 import { normalizeFolderPath } from '../utils/load-folders'
-import { decompileAssemblies } from '../utils/decompile'
+import { decompileAssembliesAsync } from '../utils/decompile'
 
 /** Content copied at each declared or legacy load root. */
 const COPY_DIRS = ['About', 'Defs', 'Patches', 'Source', 'Assemblies', 'Languages'] as const
@@ -96,10 +96,18 @@ export function syncModTree(mod: ModInfo, destRoot: string): void {
   }
 }
 
-export function decompileMod(ilspyCmd: string | null, assemblies: string[], destRoot: string, gameRoot: string): string[] {
-  const stats = decompileAssemblies(ilspyCmd, assemblies, destRoot, false, gameRoot)
+export async function decompileMod(
+  ilspyCmd: string | null,
+  assemblies: string[],
+  destRoot: string,
+  gameRoot: string,
+  progressTag?: () => string,
+): Promise<string[]> {
+  const stats = await decompileAssembliesAsync(ilspyCmd, assemblies, destRoot, false, gameRoot)
+  const tag = progressTag ? ` ${progressTag()}` : ''
   if (stats.decompiled || stats.failed.length) {
-    console.error(`[decompile] ${basename(destRoot)}: ${stats.decompiled} decompiled, ${stats.skipped} unchanged, ${stats.failed.length} failed.`)
+    const skippedNote = stats.skipped ? `, ${stats.skipped} skipped` : ''
+    console.error(`[decompile]${tag} ${basename(destRoot)}: ${stats.decompiled} decompiled, ${stats.unchanged} unchanged${skippedNote}, ${stats.failed.length} failed.`)
   }
   if (!ilspyCmd && assemblies.length) return ['assemblies not decompiled (ilspycmd not installed)']
   return stats.failed.length

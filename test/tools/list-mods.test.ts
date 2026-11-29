@@ -72,7 +72,7 @@ describe('list-mods overview (default tier)', () => {
   })
 
   test('structured rows carry only the four overview fields', () => {
-    const { structuredContent } = listMods(db)
+    const structuredContent = listMods(db).structuredContent!
 
     expect(structuredContent.total).toBe(3)
     for (const row of structuredContent.results) {
@@ -81,7 +81,7 @@ describe('list-mods overview (default tier)', () => {
   })
 
   test('source folds builtin to official and workshop to mod', () => {
-    const results = listMods(db).structuredContent.results
+    const results = listMods(db).structuredContent!.results
 
     expect(results.find(r => r.packageId === 'ludeon.rimworld')!.source).toBe('official')
     expect(results.find(r => r.packageId === 'alpha.tools')!.source).toBe('mod')
@@ -90,7 +90,7 @@ describe('list-mods overview (default tier)', () => {
   test('mods outside the profile never surface', () => {
     const result = listMods(db)
 
-    expect(result.structuredContent.results.map(r => r.packageId)).not.toContain('ghost.mod')
+    expect(result.structuredContent!.results.map(r => r.packageId)).not.toContain('ghost.mod')
     expect(result.content[0].text).not.toContain('ghost.mod')
   })
 
@@ -100,6 +100,7 @@ describe('list-mods overview (default tier)', () => {
     try {
       const result = listMods(empty)
 
+      expect(result.isError).toBeUndefined()
       expect(result.structuredContent).toEqual({ total: 0, results: [] })
       expect(result.content[0].text).toContain('No mods found')
     } finally {
@@ -124,7 +125,7 @@ describe('list-mods detail tier', () => {
   })
 
   test('detail structured rows carry all seven fields for the current page', () => {
-    const { structuredContent } = listMods(db, { detail: true })
+    const structuredContent = listMods(db, { detail: true }).structuredContent!
 
     expect(structuredContent.total).toBe(3)
     expect(structuredContent.results).toHaveLength(3)
@@ -147,11 +148,12 @@ describe('list-mods detail tier', () => {
     ])
   })
 
-  test('page out of range names the valid range', () => {
+  test('page out of range returns an MCP error naming the valid range', () => {
     const result = listMods(db, { detail: true, page: 2 })
 
+    expect(result.isError).toBe(true)
     expect(result.content[0].text).toBe('page 2 out of range (1-1)')
-    expect(result.structuredContent).toEqual({ total: 3, results: [] })
+    expect(result.structuredContent).toBeUndefined()
   })
 
   test('pages 20 mods per page by loadOrder', () => {
@@ -165,18 +167,20 @@ describe('list-mods detail tier', () => {
 
       const first = listMods(paged, { detail: true })
       expect(first.content[0].text).toContain('page 1/2')
-      expect(first.structuredContent.results).toHaveLength(20)
-      expect(first.structuredContent.results[0]!.packageId).toBe('mod.0')
-      expect(first.structuredContent.results[19]!.packageId).toBe('mod.19')
+      expect(first.structuredContent!.results).toHaveLength(20)
+      expect(first.structuredContent!.results[0]!.packageId).toBe('mod.0')
+      expect(first.structuredContent!.results[19]!.packageId).toBe('mod.19')
 
       const second = listMods(paged, { detail: true, page: 2 })
       expect(second.content[0].text).toContain('page 2/2')
-      expect(second.structuredContent.results).toHaveLength(5)
-      expect(second.structuredContent.results[0]!.packageId).toBe('mod.20')
-      expect(second.structuredContent.total).toBe(25)
+      expect(second.structuredContent!.results).toHaveLength(5)
+      expect(second.structuredContent!.results[0]!.packageId).toBe('mod.20')
+      expect(second.structuredContent!.total).toBe(25)
 
       const beyond = listMods(paged, { detail: true, page: 3 })
+      expect(beyond.isError).toBe(true)
       expect(beyond.content[0].text).toBe('page 3 out of range (1-2)')
+      expect(beyond.structuredContent).toBeUndefined()
     } finally {
       paged.close()
     }
@@ -228,12 +232,13 @@ describe('list-mods packageId lookup', () => {
     expect(withFlags.structuredContent).toEqual(single.structuredContent)
   })
 
-  test('an unknown packageId returns guidance text and empty structuredContent', () => {
+  test('an unknown packageId returns an MCP error without structuredContent', () => {
     const result = listMods(db, { packageId: 'nope.mod' })
 
+    expect(result.isError).toBe(true)
     expect(result.content[0].text).toBe(
       'Unknown packageId "nope.mod". Call list_mods without arguments for the overview.',
     )
-    expect(result.structuredContent).toEqual({ total: 0, results: [] })
+    expect(result.structuredContent).toBeUndefined()
   })
 })

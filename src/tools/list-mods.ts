@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
 import type { ModSource, ModsRow } from '../types'
-import { textResponse } from '../utils/mcp-response'
+import { textResponse, type StructuredToolResponse } from '../utils/mcp-response'
 import { listProfileMods } from '../repositories/mods-repo'
 
 const parseList = (json: string | null): string[] => (json ? JSON.parse(json) : [])
@@ -37,12 +37,12 @@ export type ListModsStructured = z.infer<typeof listModsOutputSchema>
 export function listMods(
   db: Database,
   options: ListModsOptions = {},
-): ReturnType<typeof textResponse> & { structuredContent: ListModsStructured } {
+): StructuredToolResponse<ListModsStructured> {
   const rows = listProfileMods(db)
 
   // every success result must carry structuredContent once an outputSchema is
   // registered — the SDK validates it before the result leaves the server
-  if (rows.length === 0) {
+  if (rows.length === 0 && options.packageId === undefined) {
     return {
       ...textResponse(
         'No mods found. Run bun run sync to index the development profile.',
@@ -56,12 +56,10 @@ export function listMods(
     const row = rows.find(r => r.packageId.toLowerCase() === wanted)
 
     if (!row) {
-      return {
-        ...textResponse(
-          `Unknown packageId "${options.packageId}". Call list_mods without arguments for the overview.`,
-        ),
-        structuredContent: { total: 0, results: [] },
-      }
+      return textResponse(
+        `Unknown packageId "${options.packageId}". Call list_mods without arguments for the overview.`,
+        true,
+      )
     }
 
     return {
@@ -95,10 +93,7 @@ function overviewResponse(rows: ModsRow[]) {
 function detailResponse(rows: ModsRow[], page: number) {
   const pageCount = Math.ceil(rows.length / DETAIL_PAGE_SIZE)
   if (page > pageCount) {
-    return {
-      ...textResponse(`page ${page} out of range (1-${pageCount})`),
-      structuredContent: { total: rows.length, results: [] },
-    }
+    return textResponse(`page ${page} out of range (1-${pageCount})`, true)
   }
 
   const pageRows = rows.slice((page - 1) * DETAIL_PAGE_SIZE, page * DETAIL_PAGE_SIZE)

@@ -44,7 +44,9 @@ test('rebuilds both XML trees, preserves categories, and removes obsolete source
     expect(existsSync(join(out, 'Core/.hidden.xml'))).toBe(false)
   }
   await Bun.write(join(gameRoot, 'Assembly-CSharp.dll'), 'dll')
-  await expect(sync({ ilspyCmd: null })).rejects.toThrow('ilspycmd')
+  const withoutIlspy = await sync({ ilspyCmd: null })
+  expect(withoutIlspy.status).toBe('synced')
+  expect(readdirSync(source)).toEqual([])
   rmSync(join(gameRoot, 'Version.txt'))
   await expect(sync()).rejects.toThrow('Version.txt')
 })

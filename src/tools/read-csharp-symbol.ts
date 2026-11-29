@@ -81,11 +81,10 @@ export async function readCsharpSymbol(
       ? `Member '${memberName}' in type '${typeName}'`
       : `Type '${typeName}'`
 
-    return {
-      ...textResponse(
-        `${symbolLabel} not found in index. Please check the name.`,
-      ),
-    }
+    return textResponse(
+      `${symbolLabel} not found in index. Please check the name.`,
+      true,
+    )
   }
 
   const normalizedPath =
@@ -101,6 +100,7 @@ export async function readCsharpSymbol(
     return textResponse(
       `Type '${typeName}' exists but file_path '${normalizedPath}' matched none of its ${allRows.length} definitions:\n` +
         formatDefinitionList(allRows),
+      true,
     )
   }
 
@@ -111,6 +111,7 @@ export async function readCsharpSymbol(
       `Type '${typeName}' is defined in ${rows.length} files. ` +
         `Call read_csharp_symbol again with file_path to pick one:\n` +
         formatDefinitionList(rows),
+      true,
     )
   }
 
@@ -118,11 +119,10 @@ export async function readCsharpSymbol(
 
   if (results.length === 0) {
     // the type exists but the requested member does not
-    return {
-      ...textResponse(
-        `Member '${memberName}' in type '${typeName}' not found in index. Please check the name.`,
-      ),
-    }
+    return textResponse(
+      `Member '${memberName}' in type '${typeName}' not found in index. Please check the name.`,
+      true,
+    )
   }
 
   const parts: string[] = []

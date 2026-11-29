@@ -22,9 +22,10 @@ describe('read-file', () => {
   test('reads a line range and normalizes line endings', async () => {
     await write(join(testDir, 'test.txt'), 'line1\r\nline2\r\nline3\r\nline4')
 
-    expect((await readFile(sandbox, 'test.txt', 2, 3)).content[0].text).toBe(
-      'line2\nline3\nline4',
-    )
+    const result = await readFile(sandbox, 'test.txt', 2, 3)
+
+    expect(result.isError).toBeUndefined()
+    expect(result.content[0].text).toBe('line2\nline3\nline4')
   })
 
   test('reports truncation and the continuation offset', async () => {
@@ -39,9 +40,12 @@ describe('read-file', () => {
   test('reports an out-of-bounds starting line', async () => {
     await write(join(testDir, 'test.txt'), 'line1\nline2')
 
-    const text = (await readFile(sandbox, 'test.txt', 10, 10)).content[0].text
+    const result = await readFile(sandbox, 'test.txt', 10, 10)
+    const text = result.content[0].text
 
+    expect(result.isError).toBe(true)
     expect(text).toContain('out of bounds')
+    expect(text).not.toContain('[Error]')
   })
 
   test('maps filesystem errors to tool-specific errors', async () => {

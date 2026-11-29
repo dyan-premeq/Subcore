@@ -1,14 +1,27 @@
 import { describe, expect, test } from 'bun:test'
 import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, utimesSync, writeFileSync } from 'node:fs'
-import { join } from 'node:path'
+import { basename, join } from 'node:path'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { decompileAssemblies, findIlspycmd } from '../../src/utils/decompile'
+import { decompileMod } from '../../src/sync/mod-assets'
 import { rmTemp } from '../helpers/fs'
 
 const fixtureDll = join(import.meta.dir, '../fixtures/dlls/ModAssembly.dll')
 
 describe('decompile', () => {
+  test('prefers bundled ilspycmd in binDir when present', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'rimsage-decompile-bin-'))
+    try {
+      const binName = process.platform === 'win32' ? 'ilspycmd.exe' : 'ilspycmd'
+      const bundled = join(dir, binName)
+      await Bun.write(bundled, '')
+      expect(findIlspycmd(dir)).toBe(bundled)
+    } finally {
+      await rmTemp(dir)
+    }
+  })
+
   test('skips 0Harmony.dll without touching ilspycmd', async () => {
     const dir = await mkdtemp(join(tmpdir(), 'rimsage-decompile-'))
     try {
@@ -17,7 +30,7 @@ describe('decompile', () => {
 
       // 'definitely-not-installed' never spawns: the skip happens first
       const stats = decompileAssemblies('definitely-not-installed', ['Assemblies/0Harmony.dll', 'Assemblies/HarmonyMod.RuntimeIL.dll'], dir)
-      expect(stats).toEqual({ decompiled: 0, skipped: 2, failed: [] })
+      expect(stats).toEqual({ decompiled: 0, unchanged: 0, skipped: 2, failed: [] })
     } finally {
       await rmTemp(dir)
     }
@@ -57,7 +70,7 @@ describe('decompile', () => {
       utimesSync(join(dir, 'Assemblies/ModAssembly.dll'), new Date(), new Date(Date.now() + 5000))
 
       const stats = decompileAssemblies(fakeIlspy, ['Assemblies/ModAssembly.dll'], dir)
-      expect(stats).toEqual({ decompiled: 1, skipped: 0, failed: [] })
+      expect(stats).toEqual({ decompiled: 1, unchanged: 0, skipped: 0, failed: [] })
 
       const stripped = readFileSync(outPath, 'utf8')
       const ilLines = stripped.split('\n').filter((line) => /^\s*\/\/IL_[0-9A-Fa-f]+:/.test(line))
@@ -89,21 +102,55 @@ describe('decompile', () => {
       copyFileSync(fixtureDll, join(dir, 'Assemblies/HarmonyMod.dll'))
 
       const first = decompileAssemblies(ilspy!, ['Assemblies/HarmonyMod.dll'], dir)
-      expect(first.decompiled).toBe(1)
+      expect(first).toEqual({ decompiled: 1, unchanged: 0, skipped: 0, failed: [] })
       const outPath = join(dir, 'Source-decompiled/HarmonyMod.decompiled.cs')
       expect(existsSync(outPath)).toBe(true)
 
       const second = decompileAssemblies(ilspy!, ['Assemblies/HarmonyMod.dll'], dir)
-      expect(second.skipped).toBe(1)
+      expect(second).toEqual({ decompiled: 0, unchanged: 1, skipped: 0, failed: [] })
 
       // a newer dll invalidates the cached output
       utimesSync(join(dir, 'Assemblies/HarmonyMod.dll'), new Date(), new Date(Date.now() + 5000))
       const third = decompileAssemblies(ilspy!, ['Assemblies/HarmonyMod.dll'], dir)
-      expect(third.decompiled).toBe(1)
+      expect(third).toEqual({ decompiled: 1, unchanged: 0, skipped: 0, failed: [] })
     } finally {
       rmSyncSync(dir)
     }
   }, 30000)
+
+  test('decompileMod reports excluded Harmony DLLs as skipped rather than unchanged on fresh sync', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'subcore-decompile-mod-log-'))
+    const originalError = console.error
+    const logs: string[] = []
+    console.error = (...args: unknown[]) => {
+      logs.push(args.map(String).join(' '))
+    }
+    try {
+      mkdirSync(join(dir, 'Assemblies'), { recursive: true })
+      mkdirSync(join(dir, 'Source-decompiled'), { recursive: true })
+      copyFileSync(fixtureDll, join(dir, 'Assemblies/ModAssembly.dll'))
+      copyFileSync(fixtureDll, join(dir, 'Assemblies/0Harmony.dll'))
+      copyFileSync(fixtureDll, join(dir, 'Assemblies/HarmonyMod.RuntimeIL.dll'))
+      writeFileSync(join(dir, 'Source-decompiled/ModAssembly.decompiled.cs'), 'public class ModAssembly {}')
+      utimesSync(join(dir, 'Assemblies/ModAssembly.dll'), new Date(), new Date(Date.now() + 5000))
+      const fakeIlspy = writeFakeIlspy(dir)
+
+      await decompileMod(
+        fakeIlspy,
+        ['Assemblies/0Harmony.dll', 'Assemblies/HarmonyMod.RuntimeIL.dll', 'Assemblies/ModAssembly.dll'],
+        dir,
+        dir,
+      )
+      expect(logs.at(-1)).toBe(`[decompile] ${basename(dir)}: 1 decompiled, 0 unchanged, 2 skipped, 0 failed.`)
+
+      utimesSync(join(dir, 'Assemblies/ModAssembly.dll'), new Date(), new Date(Date.now() + 10000))
+      await decompileMod(fakeIlspy, ['Assemblies/ModAssembly.dll'], dir, dir)
+      expect(logs.at(-1)).toBe(`[decompile] ${basename(dir)}: 1 decompiled, 0 unchanged, 0 failed.`)
+    } finally {
+      console.error = originalError
+      await rmTemp(dir)
+    }
+  })
 
   test.skipIf(!ilspy)('garbage dlls fail gracefully with a warning, not a crash', () => {
     const dir = mkdtempSync('rimsage-decompile-garbage-')

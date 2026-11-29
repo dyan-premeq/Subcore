@@ -1,12 +1,15 @@
 import { describe, expect, test } from 'bun:test'
+import { realpathSync } from 'node:fs'
 import { mkdtemp } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { rmTemp } from '../helpers/fs'
 import { join } from 'node:path'
 import {
+  discoverGameRoot,
   discoverMods,
   readModDir,
   escapePackageDirName,
+  parseSteamLibraryFolders,
   parseVersionTxt,
 } from '../../src/utils/mod-discovery'
 
@@ -112,5 +115,74 @@ describe('mod-discovery', () => {
     expect(parseVersionTxt('1.6')).toBe('1.6')
     expect(parseVersionTxt('v1.5.4100')).toBe('1.5.4100')
     expect(parseVersionTxt('garbage')).toBeUndefined()
+  })
+
+  test('parses modern and legacy libraryfolders.vdf entries', () => {
+    const modern = `"libraryfolders"
+{
+  "0"
+  {
+    "path" "C:\\\\Program Files (x86)\\\\Steam"
+  }
+  "1"
+  {
+    "path" "D:\\\\SteamLibrary"
+  }
+}`
+    expect(parseSteamLibraryFolders(modern)).toEqual([
+      'C:\\Program Files (x86)\\Steam',
+      'D:\\SteamLibrary',
+    ])
+
+    const legacy = `"LibraryFolders"
+{
+  "TimeNextStatsReport" "12345"
+  "1" "E:\\\\Games\\\\Steam"
+}`
+    expect(parseSteamLibraryFolders(legacy)).toEqual(['E:\\Games\\Steam'])
+  })
+
+  test('discovers RimWorld from cwd ancestors and multi-library Steam installs', async () => {
+    const root = await mkdtemp(join(tmpdir(), 'subcore-discover-'))
+    try {
+      const steamA = join(root, 'SteamA')
+      const steamB = join(root, 'SteamB')
+      const fakeMod = join(root, 'FakeMod')
+
+      // Mod-like dir has Version.txt but lacks Data/Core -> must be ignored
+      await Bun.write(join(fakeMod, 'Version.txt'), '1.7.5021')
+
+      // SteamA has an unmanifested folder; SteamB has appmanifest_294100.acf + custom installdir
+      const rimA = join(steamA, 'steamapps/common/RimWorld')
+      await Bun.write(join(rimA, 'Version.txt'), '1.7.5000')
+      await Bun.write(join(rimA, 'Data/Core/About/About.xml'), '<ModMetaData/>')
+
+      const rimB = join(steamB, 'steamapps/common/RimWorld Custom')
+      await Bun.write(join(rimB, 'Version.txt'), '1.7.5021')
+      await Bun.write(join(rimB, 'Data/Core/About/About.xml'), '<ModMetaData/>')
+      await Bun.write(join(steamB, 'steamapps/appmanifest_294100.acf'), '"AppState"\n{\n  "installdir" "RimWorld Custom"\n}')
+      await Bun.write(
+        join(steamA, 'steamapps/libraryfolders.vdf'),
+        `"libraryfolders"\n{\n  "0" { "path" "${steamA.replaceAll('\\', '\\\\')}" }\n  "1" { "path" "${steamB.replaceAll('\\', '\\\\')}" }\n}`,
+      )
+
+      const canonA = realpathSync.native(rimA)
+      const canonB = realpathSync.native(rimB)
+
+      // 1. From inside <GameRoot>/Mods/SomeMod
+      const modSubdir = join(rimA, 'Mods/SomeMod')
+      await Bun.write(join(modSubdir, 'About/About.xml'), '<ModMetaData/>')
+      expect(discoverGameRoot({ cwd: modSubdir, steamRoots: [] })).toBe(canonA)
+
+      // 2. From inside <steamapps>/workshop/content/294100 (resolves local steamapps game)
+      const workshopDir = join(steamB, 'steamapps/workshop/content/294100')
+      await Bun.write(join(workshopDir, '.keep'), '')
+      expect(discoverGameRoot({ cwd: workshopDir, steamRoots: [] })).toBe(canonB)
+
+      // 3. Multi-library VDF prefers library with appmanifest_294100.acf over fallback in SteamA
+      expect(discoverGameRoot({ cwd: fakeMod, steamRoots: [steamA] })).toBe(canonB)
+    } finally {
+      await rmTemp(root)
+    }
   })
 })

@@ -1,4 +1,14 @@
 import { describe, expect, test } from 'bun:test'
+import { existsSync } from 'node:fs'
+import { mkdtemp } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { openReadDb } from '../../src/utils/db'
+import { indexDbPath } from '../../src/utils/env'
+import { PathSandbox } from '../../src/utils/path-sandbox'
+import { readFile } from '../../src/tools/read-file'
+import { listDirectory } from '../../src/tools/list-directory'
+import { rmTemp } from '../helpers/fs'
 
 // Exercises the real MCP handshake over stdio: spawn `bun src/stdio.ts` as a
 // subprocess, run initialize -> notifications/initialized -> tools/list, and
@@ -161,6 +171,78 @@ describe('tools/list over stdio', () => {
     },
     60_000,
   )
+
+  test(
+    'an isError result on an outputSchema tool bypasses outputSchema validation over stdio',
+    async () => {
+      const proc = Bun.spawn(['bun', 'src/stdio.ts'], {
+        stdin: 'pipe',
+        stdout: 'pipe',
+        stderr: 'ignore',
+      })
+
+      try {
+        const nextMessage = lineReader(proc)
+
+        proc.stdin.write(
+          [
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 1,
+              method: 'initialize',
+              params: {
+                protocolVersion: '2026-07-28',
+                capabilities: {},
+                clientInfo: { name: 'test', version: '0' },
+              },
+            }),
+            JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }),
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: 2,
+              method: 'tools/call',
+              params: {
+                name: 'search_patches',
+                arguments: {},
+              },
+            }),
+          ]
+            .map(line => line + '\n')
+            .join(''),
+        )
+        proc.stdin.flush()
+
+        let response:
+          | { error?: unknown; result?: { isError?: unknown; content?: Array<{ text?: unknown }> } }
+          | undefined
+        while (!response) {
+          const msg = await nextMessage()
+          if (msg.id === 2) response = msg
+        }
+
+        expect(response.error).toBeUndefined()
+        expect(response.result!.isError).toBe(true)
+        if (existsSync(indexDbPath)) {
+          expect(response.result!.content![0]!.text).toContain('Provide at least one filter')
+        }
+      } finally {
+        proc.kill()
+      }
+    },
+    60_000,
+  )
+
+  test('missing index.db or dist/assets throws actionable sync guidance', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'subcore-missing-dist-'))
+    try {
+      expect(() => openReadDb(join(dir, 'index.db'))).toThrow('sync_profile')
+      const sandbox = new PathSandbox(join(dir, 'assets'))
+      await expect(readFile(sandbox, 'About/About.xml')).rejects.toThrow('sync_profile')
+      await expect(listDirectory(sandbox, '')).rejects.toThrow('sync_profile')
+    } finally {
+      await rmTemp(dir)
+    }
+  })
 })
 
 /** Reads newline-delimited JSON-RPC messages from the server's stdout. */

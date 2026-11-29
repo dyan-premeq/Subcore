@@ -331,9 +331,6 @@ export class PatchEvaluator {
         return this.opTest(opEl, record)
       default:
         record.status = 'unsupported-custom'
-        console.warn(
-          `[patch-evaluator] unsupported custom PatchOperation class "${opEl.attr('Class')?.value ?? ''}" in ${record.filePath}`,
-        )
         return false
     }
   }

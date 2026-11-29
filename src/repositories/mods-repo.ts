@@ -66,17 +66,25 @@ export function getModByPackageId(db: Database, packageId: string): ModsRow | nu
 }
 
 export function insertFromManifest(db: Database, manifest: ModsManifest): void {
-  const rows: ModInsertRow[] = manifest.mods.map(mod => ({
-    packageId: mod.packageId,
-    name: mod.name,
-    source: mod.source,
-    assetPath: mod.assetPath,
-    loadOrder: mod.loadOrder,
-    inProfile: mod.inProfile,
-    activeFolders: mod.activeFolders,
-    warnings: [...mod.warnings, ...mod.issues.map(i => `${i.kind}: ${i.detail}`)],
-    dataCategory: mod.dataCategory ?? null,
-  }))
+  const rows: ModInsertRow[] = manifest.mods.map(mod => {
+    const hasVersionWarn = mod.warnings.some(w => w.startsWith('unsupportedVersion:'))
+    return {
+      packageId: mod.packageId,
+      name: mod.name,
+      source: mod.source,
+      assetPath: mod.assetPath,
+      loadOrder: mod.loadOrder,
+      inProfile: mod.inProfile,
+      activeFolders: mod.activeFolders,
+      warnings: [
+        ...mod.warnings,
+        ...mod.issues
+          .filter(i => !(hasVersionWarn && i.kind === 'version-unsupported'))
+          .map(i => `${i.kind}: ${i.detail}`),
+      ],
+      dataCategory: mod.dataCategory ?? null,
+    }
+  })
 
   for (const extra of manifest.discoveredNotInProfile) {
     rows.push({

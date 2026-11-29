@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
 import { buildXml } from '../utils/xml-utils'
-import { textResponse } from '../utils/mcp-response'
+import { textResponse, type StructuredToolResponse } from '../utils/mcp-response'
 import {
   getDefDetailsRows,
   getDefLineage,
@@ -29,17 +29,12 @@ export const defDetailsOutputSchema = z.object({
 
 export type DefDetailsStructured = z.infer<typeof defDetailsOutputSchema>
 
-type GetDefDetailsResponse = ReturnType<typeof textResponse> & {
-  isError?: boolean
-  structuredContent?: DefDetailsStructured
-}
-
 export function getDefDetails(
   db: Database,
   defName: string,
   defType?: string,
   options: DefDetailOptions = {},
-): GetDefDetailsResponse {
+): StructuredToolResponse<DefDetailsStructured> {
   const rows = getDefDetailsRows(db, defName, defType, options)
 
   if (rows.length === 0) {
@@ -56,10 +51,7 @@ export function getDefDetails(
       errorText += `\nDid you mean: ${suggestions}`
     }
 
-    return {
-      isError: true,
-      ...textResponse(errorText),
-    }
+    return textResponse(errorText, true)
   }
 
   const sections: string[] = []

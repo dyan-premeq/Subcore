@@ -38,7 +38,7 @@ Routing:
 - "Who hooks this C# method?" -> search_harmony (Harmony patches)
 - Any other XML/C# text -> search_source (regex, slow, last resort)
 - What is in the profile -> list_mods (overview; detail:true + page for per-mod folders/assets/warnings)
-- Refresh the index on explicit request -> sync_profile. Set fromGameConfig only when asked to replace the profile with the player mod list.
+- Refresh the index on explicit request -> sync_profile (follows RimWorld's active ModsConfig.xml by default, or subcore.profile.json when present).
 - structuredContent: sync_profile/search_defs/search_patches/search_harmony/find_refs/list_mods/list_directory/get_def_details return it; search_source/read_file/read_csharp_symbol are text-only.
 
 Verification & data boundaries:
@@ -425,10 +425,9 @@ function registerTools(server: McpServer) {
     'sync_profile',
     {
       title: 'Sync the mod profile',
-      description: 'Refresh imported assets and the index for the configured development profile. Use when asked to sync after changing mods, load order, or source files.',
+      description: 'Refresh imported assets and the index (follows RimWorld ModsConfig.xml by default, or subcore.profile.json when present).',
       inputSchema: z.strictObject({
-        gameRoot: z.string().min(1).optional().describe('Local RimWorld installation. Defaults to SUBCORE_GAME_ROOT or the previously imported installation.'),
-        fromGameConfig: z.boolean().default(false).describe('Replace the development profile with a snapshot of the player ModsConfig.xml before syncing.'),
+        gameRoot: z.string().min(1).optional().describe('Local RimWorld installation. Auto-detected from Steam if omitted and not previously synced.'),
         full: z.boolean().default(false).describe('Reimport and rebuild all layers even when the inputs are unchanged.'),
       }),
       annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },

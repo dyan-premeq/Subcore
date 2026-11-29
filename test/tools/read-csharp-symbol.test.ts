@@ -91,12 +91,22 @@ afterAll(async () => {
 
 describe('read-csharp-symbol', () => {
   test('renders a method from an indexed type', async () => {
-    const text = (await readCsharpSymbol(db, sourcePath, 'Thing', 'ExposeData'))
-      .content[0].text
+    const result = await readCsharpSymbol(db, sourcePath, 'Thing', 'ExposeData')
+    const text = result.content[0].text
 
+    expect(result.isError).toBeUndefined()
     expect(text).toContain('// File: Source/Thing.cs')
     expect(text).toContain('public virtual void ExposeData()')
     expect(text).toContain('Scribe_Defs.Look')
+  })
+
+  test('reports a missing type with isError', async () => {
+    const result = await readCsharpSymbol(db, sourcePath, 'NoSuchType')
+
+    expect(result.isError).toBe(true)
+    expect(result.content[0].text).toBe(
+      "Type 'NoSuchType' not found in index. Please check the name.",
+    )
   })
 
   test('renders abstract members that end with semicolons', async () => {
@@ -107,9 +117,10 @@ describe('read-csharp-symbol', () => {
   })
 
   test('lists every file defining a shared name instead of dumping all bodies', async () => {
-    const text = (await readCsharpSymbol(db, sourcePath, 'Option')).content[0]
-      .text
+    const result = await readCsharpSymbol(db, sourcePath, 'Option')
+    const text = result.content[0].text
 
+    expect(result.isError).toBe(true)
     expect(text).toContain("Type 'Option' is defined in 3 files")
     expect(text).toContain('[vanilla] Source/One/Option.cs (line 1)')
     expect(text).toContain('[test.mod] Mods/test.mod/Source/Option.cs (line 1)')
@@ -162,10 +173,10 @@ describe('read-csharp-symbol', () => {
   })
 
   test('Type.NoSuchMember reports the member as not found', async () => {
-    const text = (await readCsharpSymbol(db, sourcePath, 'Thing.Nope'))
-      .content[0].text
+    const result = await readCsharpSymbol(db, sourcePath, 'Thing.Nope')
 
-    expect(text).toBe(
+    expect(result.isError).toBe(true)
+    expect(result.content[0].text).toBe(
       "Member 'Nope' in type 'Thing' not found in index. Please check the name.",
     )
   })
@@ -215,16 +226,16 @@ describe('read-csharp-symbol', () => {
   })
 
   test('lists candidates when file_path matches none of the definitions', async () => {
-    const text = (
-      await readCsharpSymbol(
-        db,
-        sourcePath,
-        'Option',
-        undefined,
-        'Source/Nope/Option.cs',
-      )
-    ).content[0].text
+    const result = await readCsharpSymbol(
+      db,
+      sourcePath,
+      'Option',
+      undefined,
+      'Source/Nope/Option.cs',
+    )
+    const text = result.content[0].text
 
+    expect(result.isError).toBe(true)
     expect(text).toContain(
       "file_path 'Source/Nope/Option.cs' matched none of its 3 definitions",
     )
@@ -239,11 +250,10 @@ describe('read-csharp-symbol', () => {
   })
 
   test('reports a missing member', async () => {
-    const text = (
-      await readCsharpSymbol(db, sourcePath, 'Thing', 'MissingMethod')
-    ).content[0].text
+    const result = await readCsharpSymbol(db, sourcePath, 'Thing', 'MissingMethod')
 
-    expect(text).toContain(
+    expect(result.isError).toBe(true)
+    expect(result.content[0].text).toContain(
       "Member 'MissingMethod' in type 'Thing' not found in index",
     )
   })

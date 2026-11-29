@@ -16,7 +16,7 @@ Subcore 是一个给 RimWorld Mod 开发用的 MCP Server，基于 [**realloon/R
 
 - [Bun](https://bun.com/)（内置 SQLite 3.43+，需要支持 [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables)）
 - [ripgrep](https://github.com/BurntSushi/ripgrep)（确保 `rg` 在 `PATH` 中）
-- 反编译 DLL 用（可选但建议装）：[ilspycmd](https://github.com/icsharpcode/ILSpy)
+- 反编译 DLL 用（可选）：[ilspycmd](https://github.com/icsharpcode/ILSpy)（通过下述 `dotnet tool` 全局安装需要本机具备 `.NET` 运行时；也可直接把独立可执行文件放在 `bin/ilspycmd.exe`（Windows）或 `bin/ilspycmd`（Linux/macOS））。未安装时依然可以正常同步和排查 XML Def 与补丁冲突，只是跳过 C#/Harmony 程序集反编译并给出警告：
   ```sh
   dotnet tool install -g ilspycmd
   ```
@@ -29,42 +29,37 @@ bun install
 
 ### 3. 第一次同步
 
-第一次运行需要传入包含 RimWorld `Version.txt` 的游戏根目录。跑过一次后 Subcore 会记住这个路径，后续不用再传（也可以通过环境变量 `SUBCORE_GAME_ROOT` 覆盖）。
+Subcore 会自动查找本机 Steam 环世界目录，并默认直接跟随游戏当前启用的 `ModsConfig.xml`：
 
-- **直接照搬你游戏里当前启用的 Mod 列表**（读取 `ModsConfig.xml` 写入 `subcore.profile.json` 并建索引）：
-  ```sh
-  bun run sync "/path/to/RimWorld" --from-game-config
-  ```
-- **或者自己维护开发列表**（先写好 `subcore.profile.json` 再运行；如果文件不存在，会按纯原版 + 全 DLC 索引）：
-  ```sh
-  bun run sync "/path/to/RimWorld"
-  ```
+```sh
+bun run sync
+```
 
+如果游戏装在非标准目录，首次运行手动传入一次包含 `Version.txt` 的游戏根目录即可（后续会记住，也可通过环境变量 `SUBCORE_GAME_ROOT` 覆盖）：
+
+```sh
+bun run sync "/path/to/RimWorld"
+```
+
+> **耗时与存储说明**：百模组级别的整合包首次全量同步需反编译原版与 Mod DLL，通常需要**数分钟**（之后无改动时几十毫秒跳过，单 Mod 改动增量同步通常只需数秒）。所有复制的资产与 `index.db` 均只存放在 `<Subcore>/dist/` 下（百模组环境约占 150–300 MB），不会修改游戏本体或创意工坊目录。
 > 根据 [RimWorld EULA](https://rimworldgame.com/eula)，为开发 Mod 反编译游戏代码是允许的。
 
 ---
 
 ## Profile 与同步机制
 
-Subcore 刻意把**开发用 Mod 列表（Profile）**和**游戏里的 `ModsConfig.xml`** 分开了：
+Subcore 默认实时跟随你游戏/启动器里当前的 Mod 列表，不需要手动维护配置；同时允许 Mod 开发者按需**锁定**一份独立配置：
 
-| 来源 | 用途 | 默认会读吗？ |
+| 来源 | 用途 | 默认行为 |
 | --- | --- | --- |
-| `subcore.profile.json`（可用 `SUBCORE_PROFILE` 或 `--profile` 指定） | Subcore 导入和建索引的**唯一默认依据** | **会**（`bun run sync` 和 MCP `sync_profile` 默认都读它） |
-| RimWorld 的 `ModsConfig.xml`（自动探测，也可用 `SUBCORE_MODS_CONFIG` / `--mods-config` 指定） | 玩家当前在游戏里启用的 Mod 列表 | **不会**——只有显式传 `--from-game-config` 或 `fromGameConfig: true` 时才会读取 |
-
-这样设计的原因很简单：写 Mod 时通常只想固定测几个依赖 Mod，不想自己换个几百 Mod 的日常档玩一局，回头把开发索引全冲掉。所以平时直接跑 `bun run sync`，只会按现有的 `subcore.profile.json` 检查文件变化（包括修改 profile、本地 Mod 改动、创意工坊更新、游戏本体更新）并做增量同步，**不会**去读 `ModsConfig.xml`。
-
-当你确实想把游戏里当前的 Mod 列表同步过来时，再显式加上 `--from-game-config`。
+| `subcore.profile.json`（可用 `SUBCORE_PROFILE` 或 `--profile` 指定） | 可选的**锁定开发配置** | **存在时才生效**——只要文件存在或传了 `--profile`，就优先按它走，避免日常换 Mod 玩影响开发环境 |
+| RimWorld 的 `ModsConfig.xml`（自动探测，也可用 `SUBCORE_MODS_CONFIG` / `--mods-config` 指定） | 玩家当前在游戏 / RimSort 里启用的 Mod 与排序 | **默认实时跟随**——没有锁定 profile 时每次同步自动读取它（找不到则按纯原版 + 全 DLC 索引） |
 
 ### 常用同步命令
 
 ```sh
-# 按当前开发 profile 做增量同步（没改动时很快就会跳过）
+# 增量同步（自动探测环世界并实时跟随 ModsConfig.xml；若有 subcore.profile.json 则按它走）
 bun run sync
-
-# 用游戏当前的 ModsConfig.xml 覆盖 subcore.profile.json，然后同步
-bun run sync --from-game-config
 
 # 强制全量重新导入并重建所有索引
 bun run sync --full
@@ -80,12 +75,14 @@ bun run sync "/path/to/RimWorld" \
 
 命令行和 MCP 工具 `sync_profile` 使用同一套同步流程。运行 `bun run regression:patches` 可以查看当前索引的补丁执行统计。
 
-### `subcore.profile.json` 格式
+### 可选锁定配置（`subcore.profile.json`）
+
+如果你在开发自己的 Mod，不想被平时玩的整合包列表干扰，可以在仓库根目录放一个 `subcore.profile.json`（或传 `--profile`）：
 
 ```jsonc
 {
   "name": "my-mod-project",
-  "gameVersion": "1.6", // 可选：主次版本和当前游戏不一致时会给出警告
+  "gameVersion": "1.7", // 可选：主次版本和当前游戏不一致时会给出警告
   "base": "all-dlc", // "all-dlc" | "core-only"
   "mods": [
     "brrainz.harmony",
@@ -96,16 +93,16 @@ bun run sync "/path/to/RimWorld" \
 }
 ```
 
-用 `--from-game-config` 生成时，Subcore 会把 `autoOrder` 设为 `false`，原样保留你在游戏里的排序；如果已安装的 DLC 里只启用了一部分，`base` 会切成 `"core-only"` 并把启用的 DLC 显式列进 `mods`。
+默认直接跟随 `ModsConfig.xml` 时，Subcore 会设为 `autoOrder: false`，原样保留你在游戏里的排序；如果已安装的 DLC 里只启用了一部分，`base` 会切换为 `"core-only"` 并把启用的 DLC 显式列出来。
 
 ### 环境变量
 
 | 变量名 | 说明 |
 | --- | --- |
-| `SUBCORE_GAME_ROOT` | RimWorld 安装目录（优先级高于上次记住的路径） |
+| `SUBCORE_GAME_ROOT` | RimWorld 安装目录（优先级高于自动探测与上次记住的路径） |
 | `SUBCORE_WORKSHOP_ROOT` | 包含 `content/294100` 的 Steam 创意工坊目录（默认会顺着游戏目录自动找） |
-| `SUBCORE_MODS_CONFIG` | `ModsConfig.xml` 路径（仅在传 `--from-game-config` / `fromGameConfig: true` 时生效） |
-| `SUBCORE_PROFILE` | 换用其他 profile JSON 文件（默认 `<仓库根目录>/subcore.profile.json`） |
+| `SUBCORE_MODS_CONFIG` | `ModsConfig.xml` 路径（未设置锁定 profile 时覆盖默认探测路径） |
+| `SUBCORE_PROFILE` | 锁定 profile JSON 路径（设置后优先于 `ModsConfig.xml`） |
 | `PORT` | `bun run start:http` 的监听端口（默认 `3000`） |
 
 命令行参数的优先级高于环境变量。
@@ -118,7 +115,7 @@ Subcore 内置了 MCP server `instructions` 和各工具的参数说明，支持
 
 ### Stdio 模式（Claude Code、Cursor、Claude Desktop、Antigravity 等）
 
-在客户端的 MCP 配置文件（如 `.cursor/mcp.json`、`claude_desktop_config.json`）里加上：
+在客户端的 MCP 配置文件（如 `.mcp.json`、`.cursor/mcp.json`、`claude_desktop_config.json`）里加上：
 
 ```json
 {
@@ -130,6 +127,8 @@ Subcore 内置了 MCP server `instructions` 和各工具的参数说明，支持
   }
 }
 ```
+
+Windows 下请写双反斜杠或正斜杠路径（如 `"C:\\path\\to\\Subcore\\src\\stdio.ts"` 或 `"C:/path/to/Subcore/src/stdio.ts"`）。该配置**无需额外指定 `cwd`**，任意 Mod 项目目录指向同一份 Subcore 仓库即可共享其 `<Subcore>/dist/index.db`。
 
 ### Streamable HTTP 模式
 
@@ -183,10 +182,9 @@ bun run start:http
 ### Profile 与索引管理
 
 - **`list_mods`** — 查看当前 profile 里有哪些 Mod、加载顺序以及依赖/兼容警告（`detail: true` + `page` 或传单个 `packageId` 可看详细目录和资产计数）。
-- **`sync_profile`** — 刷新当前开发 profile 的导入资产和索引：
-  - `fromGameConfig`（默认 `false`）：**只有**想用游戏 `ModsConfig.xml` 覆盖当前开发 profile 时才设为 `true`。
+- **`sync_profile`** — 刷新导入资产和索引（默认实时跟随游戏 `ModsConfig.xml`，存在 `subcore.profile.json` 时按锁定配置走）：
   - `full`（默认 `false`）：强制全量重导入和重建索引。
-  - `gameRoot`（可选）：临时指定 RimWorld 安装目录。
+  - `gameRoot`（可选）：临时指定 RimWorld 安装目录（未指定时自动探测或使用记忆路径）。
 
 ---
 

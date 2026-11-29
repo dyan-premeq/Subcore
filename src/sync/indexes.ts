@@ -41,8 +41,10 @@ export async function refreshIndexes(
   }
   const sourceDirs = vanillaXml ? [...codeDirs, directory('Defs'), directory('Patches')] : codeDirs
   if (sourceDirs.length || removed.length) {
+    console.error('[sync] Indexing full-text source files...')
     const { indexSourceFiles } = await import('./source-index')
-    await indexSourceFiles(db, sourceDirs, removed.map(m => m.assetPath), full)
+    const ftsCount = await indexSourceFiles(db, sourceDirs, removed.map(m => m.assetPath), full)
+    console.error(`[sync] Indexed ${ftsCount} source files into FTS5.`)
   }
 
   let predicates = update.predicates
@@ -50,6 +52,7 @@ export async function refreshIndexes(
     hashValues(xmlOwners(prior)) !== hashValues(xmlOwners(manifest)) ||
     hashValues(conditionResults(predicates, prior.mods)) !== hashValues(conditionResults(predicates, mods))
   if (xmlRebuilt) {
+    console.error('[sync] Evaluating XML Defs, PatchOperations & inheritance...')
     const { indexXml } = await import('./xml-index')
     const trace = new XmlConditions()
     await indexXml(db, manifest, assets, trace)

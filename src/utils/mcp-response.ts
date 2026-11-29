@@ -1,3 +1,7 @@
+export type StructuredToolResponse<T> = ReturnType<typeof textResponse> & {
+  structuredContent?: T
+}
+
 export function textResponse(
   text: string,
   isError?: boolean,

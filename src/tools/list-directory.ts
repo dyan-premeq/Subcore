@@ -1,3 +1,4 @@
+import { existsSync } from 'node:fs'
 import { readdir } from 'node:fs/promises'
 import { z } from 'zod'
 import { PathSandbox } from '../utils/path-sandbox'
@@ -49,6 +50,11 @@ export async function listDirectory(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
+      if (!existsSync(sandbox.basePath)) {
+        throw new Error(
+          'Subcore assets not found (dist/assets is missing). Call the "sync_profile" tool or run "bun run sync" first.',
+        )
+      }
       throw new Error(`Directory not found: ${path || '/'}`)
     }
     if (fsError.code === 'ENOTDIR') {

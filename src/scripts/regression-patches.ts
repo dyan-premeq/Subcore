@@ -18,7 +18,7 @@ import { Glob } from 'bun'
 import { existsSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import { gameRootFromEnv, indexDbPath, workshopRootFromEnv } from '../utils/env'
-import { inferWorkshopRoot } from '../utils/mod-discovery'
+import { discoverGameRoot, inferWorkshopRoot } from '../utils/mod-discovery'
 import { countPatchOpsByStatus } from '../repositories/patches-repo'
 import { PatchEvaluator } from '../utils/patch-evaluator'
 
@@ -31,9 +31,9 @@ if (process.argv.includes('--workshop')) {
 // #region --workshop: full static scan of every patch file on disk
 
 async function reportWorkshopCorpus(): Promise<void> {
-  const gameRoot = gameRootFromEnv()
+  const gameRoot = gameRootFromEnv() ?? discoverGameRoot()
   if (!gameRoot) {
-    console.error('SUBCORE_GAME_ROOT is not set (required for --workshop).')
+    console.error('Could not find RimWorld installation. Set SUBCORE_GAME_ROOT (required for --workshop).')
     process.exit(1)
   }
 

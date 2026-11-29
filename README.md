@@ -16,7 +16,7 @@ Subcore reconstructs RimWorld's mod loading pipeline—resolving `LoadFolders.xm
 
 - [Bun](https://bun.com/) (bundled with SQLite 3.43+ and [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables) support)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg` on `PATH`)
-- Optional, for C# assembly decompilation: [ilspycmd](https://github.com/icsharpcode/ILSpy)
+- Optional, for C# assembly decompilation: [ilspycmd](https://github.com/icsharpcode/ILSpy) (requires the .NET runtime, or place a prebuilt binary at `bin/ilspycmd.exe` on Windows / `bin/ilspycmd` on Linux & macOS). Without it, XML Defs and Patches still sync cleanly while C#/Harmony assembly decompilation is skipped with a warning:
   ```sh
   dotnet tool install -g ilspycmd
   ```
@@ -29,40 +29,37 @@ bun install
 
 ### 3. Run Your First Sync
 
-On the first sync, pass the directory containing RimWorld's `Version.txt`. Subcore remembers this path for future runs (or you can set `SUBCORE_GAME_ROOT`).
+Subcore auto-detects your Steam RimWorld installation and follows your live `ModsConfig.xml` by default:
 
-- **Start from your current RimWorld mod list** (snapshots `ModsConfig.xml` into `subcore.profile.json` and indexes it):
-  ```sh
-  bun run sync "/path/to/RimWorld" --from-game-config
-  ```
-- **Or use a hand-curated development profile** (edit `subcore.profile.json`, then sync; if the file is missing, Subcore falls back to vanilla-only):
-  ```sh
-  bun run sync "/path/to/RimWorld"
-  ```
+```sh
+bun run sync
+```
 
+If RimWorld lives outside standard Steam libraries, pass the directory containing `Version.txt` on the first run (Subcore remembers it afterwards, or set `SUBCORE_GAME_ROOT`):
+
+```sh
+bun run sync "/path/to/RimWorld"
+```
+
+> **Timing & storage**: On a 100+ mod pack, the first sync typically takes **several minutes** while decompiling C# assemblies (subsequent unchanged/incremental syncs finish in milliseconds to a few seconds). All copied files and `index.db` live solely under `<Subcore>/dist/` (roughly 150–300 MB for a large pack); RimWorld's install and Workshop folders are never modified.
 > Decompiling RimWorld for mod development is permitted under the [RimWorld EULA](https://rimworldgame.com/eula).
 
 ---
 
 ## Profiles & Syncing
 
-Subcore deliberately separates your **development profile** from the game's live **`ModsConfig.xml`**:
+Subcore follows your game's active mod list out of the box, and lets mod authors **pin** a curated profile whenever they want isolation:
 
-| Source                                                                                 | Role                                                                | Used by default?                                                                           |
-| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------ |
-| `subcore.profile.json` (or `SUBCORE_PROFILE` / `--profile`)                            | **Single source of truth** for what Subcore imports and indexes     | **Yes** (`bun run sync`, MCP `sync_profile`)                                               |
-| RimWorld `ModsConfig.xml` (auto-discovered or `SUBCORE_MODS_CONFIG` / `--mods-config`) | Optional snapshot source of the player's currently enabled mod list | **No** — only read when you explicitly pass `--from-game-config` or `fromGameConfig: true` |
-
-Why? When developing a mod, your curated test profile should stay stable even if you change mods for a personal playthrough. Ordinary sync refreshes files and indexes for the **configured development profile** (picking up edits to `subcore.profile.json`, local mod changes, Steam Workshop updates, or RimWorld version updates) without touching it from `ModsConfig.xml`.
+| Source                                                                                 | Role                                                                | Used by default?                                                                                                    |
+| -------------------------------------------------------------------------------------- | ------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------- |
+| `subcore.profile.json` (or `SUBCORE_PROFILE` / `--profile`)                            | Optional **pinned** development profile                             | **Only when present** — overrides `ModsConfig.xml` so personal playthrough changes do not touch your dev setup      |
+| RimWorld `ModsConfig.xml` (auto-discovered or `SUBCORE_MODS_CONFIG` / `--mods-config`) | Live mod list and load order currently enabled in RimWorld / RimSort | **Yes** — read live whenever no pinned profile exists (falls back to vanilla-only if `ModsConfig.xml` is missing) |
 
 ### Common Sync Commands
 
 ```sh
-# Incremental sync of the current development profile (fast no-op when unchanged)
+# Incremental sync (auto-detects RimWorld and follows ModsConfig.xml, or subcore.profile.json when present)
 bun run sync
-
-# Overwrite subcore.profile.json with RimWorld's active ModsConfig.xml, then sync
-bun run sync --from-game-config
 
 # Force a full re-import and rebuild of all indexes even when inputs are unchanged
 bun run sync --full
@@ -78,7 +75,9 @@ bun run sync "/path/to/RimWorld" \
 
 The CLI and the MCP tool `sync_profile` use the same sync pipeline. To audit patch compatibility in the published index, run `bun run regression:patches`.
 
-### Profile Format (`subcore.profile.json`)
+### Optional Pinned Profile (`subcore.profile.json`)
+
+Create `subcore.profile.json` in the repo root (or pass `--profile`) when you want a fixed mod list instead of following `ModsConfig.xml`:
 
 ```jsonc
 {
@@ -94,17 +93,17 @@ The CLI and the MCP tool `sync_profile` use the same sync pipeline. To audit pat
 }
 ```
 
-When generated via `--from-game-config`, Subcore sets `autoOrder: false` to preserve your exact in-game load order (and switches `base` to `"core-only"` with explicit DLC entries if only a subset of installed DLCs is active).
+When following `ModsConfig.xml`, Subcore preserves your exact in-game load order (`autoOrder: false`) and sets `base` to `"core-only"` with explicit DLC entries if only a subset of installed DLCs is active.
 
 ### Environment Variables
 
-| Variable                | Purpose                                                                                 |
-| ----------------------- | --------------------------------------------------------------------------------------- |
-| `SUBCORE_GAME_ROOT`     | RimWorld installation directory (overrides the remembered path)                         |
-| `SUBCORE_WORKSHOP_ROOT` | Steam Workshop root containing `content/294100` (auto-discovered beside the game root by default)        |
-| `SUBCORE_MODS_CONFIG`   | Path to `ModsConfig.xml` (used only with `--from-game-config` / `fromGameConfig: true`) |
-| `SUBCORE_PROFILE`       | Alternate profile JSON path (defaults to `<repo>/subcore.profile.json`)                 |
-| `PORT`                  | Listening port for `bun run start:http` (defaults to `3000`)                            |
+| Variable                | Purpose                                                                                                |
+| ----------------------- | ------------------------------------------------------------------------------------------------------ |
+| `SUBCORE_GAME_ROOT`     | RimWorld installation directory (overrides auto-detection and the remembered path)                     |
+| `SUBCORE_WORKSHOP_ROOT` | Steam Workshop root containing `content/294100` (auto-discovered beside the game root by default)      |
+| `SUBCORE_MODS_CONFIG`   | Path to `ModsConfig.xml` (overrides default discovery unless a pinned profile file overrides it)        |
+| `SUBCORE_PROFILE`       | Pinned profile JSON path (overrides `ModsConfig.xml` when set)                                         |
+| `PORT`                  | Listening port for `bun run start:http` (defaults to `3000`)                                           |
 
 CLI flags take precedence over environment variables.
 
@@ -116,7 +115,7 @@ Subcore embeds built-in MCP server `instructions` and tool schemas so compliant 
 
 ### Stdio Transport (Claude Code, Cursor, Claude Desktop, Antigravity, etc.)
 
-Add Subcore to your client's MCP configuration (e.g. `.cursor/mcp.json` or `claude_desktop_config.json`):
+Add Subcore to your client's MCP configuration (e.g. `.mcp.json`, `.cursor/mcp.json`, or `claude_desktop_config.json`):
 
 ```json
 {
@@ -128,6 +127,8 @@ Add Subcore to your client's MCP configuration (e.g. `.cursor/mcp.json` or `clau
   }
 }
 ```
+
+On Windows, escape backslashes (or use forward slashes) in JSON, e.g. `"C:\\path\\to\\Subcore\\src\\stdio.ts"` or `"C:/path/to/Subcore/src/stdio.ts"`. No `cwd` setting is needed; any project directory pointing to the same Subcore checkout shares its `<Subcore>/dist/index.db`.
 
 ### Streamable HTTP Transport
 
@@ -181,10 +182,9 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 ### Profile & Index Management
 
 - **`list_mods`** — Overview of active mods in the profile, load order, and dependency/compatibility warnings (`detail: true` + `page` or `packageId` for per-mod folders and asset counts).
-- **`sync_profile`** — Refresh imported assets and the SQLite index for the configured development profile.
-  - `fromGameConfig` *(default `false`)*: Set `true` **only** when you explicitly want to replace the development profile with a snapshot of `ModsConfig.xml` before syncing.
+- **`sync_profile`** — Refresh imported assets and the index (follows RimWorld's active `ModsConfig.xml` by default, or `subcore.profile.json` when present).
   - `full` *(default `false`)*: Force a fresh re-import and rebuild of all layers.
-  - `gameRoot` *(optional)*: Override `SUBCORE_GAME_ROOT` / remembered installation path.
+  - `gameRoot` *(optional)*: Override Steam auto-detection / `SUBCORE_GAME_ROOT` / remembered installation path.
 
 ---
 

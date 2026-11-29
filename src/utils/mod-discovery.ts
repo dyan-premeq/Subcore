@@ -1,5 +1,7 @@
-import { readdirSync, existsSync, readFileSync } from 'node:fs'
-import { basename, join } from 'node:path'
+import { spawnSync } from 'bun'
+import { readdirSync, existsSync, readFileSync, realpathSync } from 'node:fs'
+import { homedir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
 import type {
   LoadFolderEntry,
   ModDependency,
@@ -440,7 +442,186 @@ export function escapePackageDirName(packageId: string): string {
   return packageId.toLowerCase().replace(/[^a-z0-9.]/g, '_')
 }
 
-// #region Workshop root inference
+// #region Game & Workshop root discovery
+
+export interface DiscoverGameRootOptions {
+  cwd?: string
+  platform?: NodeJS.Platform
+  homeDir?: string
+  steamRoots?: string[]
+}
+
+/**
+ * Parses Steam's libraryfolders.vdf (both modern `"path"` blocks and legacy
+ * numbered entries) into unescaped library root paths.
+ */
+export function parseSteamLibraryFolders(vdf: string): string[] {
+  const paths: string[] = []
+  const seen = new Set<string>()
+  const add = (raw: string) => {
+    const clean = raw.replaceAll('\\\\', '\\').trim()
+    if (!clean) return
+    const key = process.platform === 'win32' ? clean.toLowerCase() : clean
+    if (seen.has(key)) return
+    seen.add(key)
+    paths.push(clean)
+  }
+
+  for (const match of vdf.matchAll(/"path"\s+"([^"]+)"/gi)) {
+    add(match[1]!)
+  }
+  for (const match of vdf.matchAll(/^\s*"\d+"\s+"([^"]+)"/gm)) {
+    add(match[1]!)
+  }
+  return paths
+}
+
+function canonicalPath(dir: string): string {
+  try {
+    return realpathSync.native(dir)
+  } catch {
+    return resolve(dir)
+  }
+}
+
+function isValidGameRoot(dir: string): boolean {
+  if (!existsSync(join(dir, 'Data/Core'))) return false
+  const versionPath = join(dir, 'Version.txt')
+  if (!existsSync(versionPath)) return false
+  try {
+    return parseVersionTxt(readFileSync(versionPath, 'utf8')) !== undefined
+  } catch {
+    return false
+  }
+}
+
+function checkSteamApps(steamapps: string): { root: string; hasManifest: boolean } | undefined {
+  if (!existsSync(steamapps)) return undefined
+  const acfPath = join(steamapps, 'appmanifest_294100.acf')
+  const hasManifest = existsSync(acfPath)
+  let installDir: string | undefined
+  if (hasManifest) {
+    try {
+      const acf = readFileSync(acfPath, 'utf8')
+      installDir = /"installdir"\s+"([^"]+)"/i.exec(acf)?.[1]?.replaceAll('\\\\', '\\')
+    } catch {
+      // fall back to default directory name
+    }
+  }
+  const dirNames = Array.from(new Set([installDir, 'RimWorld'].filter((n): n is string => Boolean(n))))
+  for (const name of dirNames) {
+    const appDir = join(steamapps, 'common', name)
+    for (const candidate of [appDir, join(appDir, 'RimWorldMac.app/Contents/Resources')]) {
+      if (isValidGameRoot(candidate)) {
+        return { root: canonicalPath(candidate), hasManifest }
+      }
+    }
+  }
+  return undefined
+}
+
+function queryWindowsSteamRegistry(): string[] {
+  const queries: [string, string][] = [
+    ['HKLM\\SOFTWARE\\WOW6432Node\\Valve\\Steam', 'InstallPath'],
+    ['HKLM\\SOFTWARE\\Valve\\Steam', 'InstallPath'],
+    ['HKCU\\Software\\Valve\\Steam', 'SteamPath'],
+  ]
+  const found: string[] = []
+  for (const [key, value] of queries) {
+    try {
+      const res = spawnSync(['reg.exe', 'query', key, '/v', value], {
+        stdout: 'pipe',
+        stderr: 'ignore',
+      })
+      if (res.exitCode !== 0) continue
+      const match = /REG_SZ\s+(.+)$/im.exec(res.stdout.toString())
+      if (match?.[1]?.trim()) found.push(match[1].trim())
+    } catch {
+      // ignore missing reg.exe or registry lookup failures
+    }
+  }
+  return found
+}
+
+function platformSteamRoots(platform: NodeJS.Platform, home: string): string[] {
+  switch (platform) {
+    case 'win32':
+      return [
+        ...queryWindowsSteamRegistry(),
+        join(process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)', 'Steam'),
+        join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Steam'),
+      ]
+    case 'linux':
+      return [
+        join(home, '.local/share/Steam'),
+        join(home, '.steam/steam'),
+        join(home, '.steam/root'),
+        join(home, '.var/app/com.valvesoftware.Steam/.local/share/Steam'),
+      ]
+    case 'darwin':
+      return [join(home, 'Library/Application Support/Steam')]
+    default:
+      return []
+  }
+}
+
+/**
+ * Discovers the local RimWorld installation by walking `cwd` ancestors
+ * and scanning Steam libraries via registry / platform paths + libraryfolders.vdf.
+ */
+export function discoverGameRoot(options: DiscoverGameRootOptions = {}): string | undefined {
+  const cwd = resolve(options.cwd ?? process.cwd())
+  let cur = cwd
+  while (true) {
+    if (isValidGameRoot(cur)) return canonicalPath(cur)
+    if (basename(cur).toLowerCase() === 'steamapps') {
+      const found = checkSteamApps(cur)
+      if (found) return found.root
+    }
+    const parent = dirname(cur)
+    if (parent === cur) break
+    cur = parent
+  }
+
+  const platform = options.platform ?? process.platform
+  const home = options.homeDir ?? homedir()
+  const roots = options.steamRoots ?? platformSteamRoots(platform, home)
+
+  const libraries: string[] = []
+  const seenLibs = new Set<string>()
+  const addLibrary = (dir: string) => {
+    const resolved = canonicalPath(dir)
+    const key = platform === 'win32' ? resolved.toLowerCase() : resolved
+    if (seenLibs.has(key)) return
+    seenLibs.add(key)
+    libraries.push(resolved)
+  }
+
+  for (const steamRoot of roots) {
+    if (!existsSync(steamRoot)) continue
+    addLibrary(steamRoot)
+    for (const vdfRel of ['steamapps/libraryfolders.vdf', 'config/libraryfolders.vdf']) {
+      const vdfPath = join(steamRoot, vdfRel)
+      if (!existsSync(vdfPath)) continue
+      try {
+        for (const lib of parseSteamLibraryFolders(readFileSync(vdfPath, 'utf8'))) {
+          if (existsSync(lib)) addLibrary(lib)
+        }
+      } catch {
+        // ignore unreadable libraryfolders.vdf
+      }
+    }
+  }
+
+  let fallback: string | undefined
+  for (const lib of libraries) {
+    const found = checkSteamApps(join(lib, 'steamapps'))
+    if (!found) continue
+    if (found.hasManifest) return found.root
+    fallback ??= found.root
+  }
+  return fallback
+}
 
 /**
  * Steam default layout: game lives at <steam>/steamapps/common/RimWorld ->

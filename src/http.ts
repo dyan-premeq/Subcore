@@ -18,7 +18,4 @@ const httpServer = serve({
   },
 })
 
-console.error(
-  '\x1b[32m%s\x1b[0m',
-  `Subcore MCP HTTP server listening on ${httpServer.url}`,
-)
+console.error(`Subcore MCP HTTP server listening on ${httpServer.url}`)

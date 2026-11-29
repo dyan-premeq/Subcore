@@ -1,4 +1,4 @@
-import { Glob, spawnSync } from 'bun'
+import { Glob, spawn } from 'bun'
 import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
 import { dirname, join, relative } from 'node:path'
 import { stripIlComments } from '../utils/decompile'
@@ -25,21 +25,34 @@ export function importVanillaXml(gameRoot: string, assets: string): void {
   }
 }
 
-export function importVanillaSource(gameRoot: string, assets: string, ilspyCmd: string | null): void {
-  const targets = VANILLA_ASSEMBLIES.filter(name => existsSync(join(gameRoot, name + '.dll')))
-  if (targets.length && !ilspyCmd) {
-    throw new Error('Vanilla source import requires ilspycmd (dotnet tool install -g ilspycmd)')
-  }
+export async function importVanillaSource(gameRoot: string, assets: string, ilspyCmd: string | null): Promise<void> {
   const source = join(assets, 'Source')
   rmSync(source, { recursive: true, force: true })
   mkdirSync(source, { recursive: true })
-  for (const name of targets) {
+  const targets = VANILLA_ASSEMBLIES.filter(name => existsSync(join(gameRoot, name + '.dll')))
+  if (!ilspyCmd) {
+    if (targets.length) {
+      console.warn('[decompile] ilspycmd not found — skipping vanilla assembly decompilation.')
+    }
+    return
+  }
+  if (targets.length === 0) return
+
+  console.error(`[sync] Decompiling ${targets.length} vanilla assembly(ies) (${targets.join(', ')})...`)
+  let done = 0
+  await Promise.all(targets.map(async name => {
+    const t0 = performance.now()
     const dll = join(gameRoot, name + '.dll')
     const out = join(source, name)
-    console.error('Decompiling ' + name)
-    const result = spawnSync([ilspyCmd!, '-p', '-r', gameRoot, '-o', out, dll, '--disable-updatecheck'])
-    if (result.exitCode !== 0) throw new Error(name + ': ' + result.stderr.toString())
+    const proc = spawn([ilspyCmd, '-p', '-r', gameRoot, '-o', out, dll, '--disable-updatecheck'], {
+      stdout: 'ignore',
+      stderr: 'pipe',
+    })
+    const [exitCode, stderrText] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
+    if (exitCode !== 0) throw new Error(name + ': ' + stderrText)
     for (const path of new Glob('**/*.csproj').scanSync({ cwd: out, absolute: true, dot: true })) rmSync(path)
     for (const path of new Glob('**/*.cs').scanSync({ cwd: out, absolute: true, dot: true })) stripIlComments(path)
-  }
+    const secs = ((performance.now() - t0) / 1000).toFixed(1)
+    console.error(`[decompile] [vanilla ${++done}/${targets.length}] ${name} (${secs}s)`)
+  }))
 }

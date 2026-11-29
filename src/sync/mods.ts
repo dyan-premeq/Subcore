@@ -1,4 +1,5 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { availableParallelism } from 'node:os'
 import { basename, join } from 'node:path'
 import { decompileMod, syncModTree } from './mod-assets'
 import type { ManifestMod, ModsManifest, ResolvedLoadOrder } from '../types'
@@ -6,7 +7,14 @@ import { computeEffectiveAssemblies, computeEffectiveFiles, selectLoadFolders } 
 import { escapePackageDirName } from '../utils/mod-discovery'
 import { digest } from './fingerprints'
 
-export function prepareMods(
+interface DecompileJob {
+  next: ManifestMod
+  baseWarnings: string[]
+  assemblies: string[]
+  dest: string
+}
+
+export async function prepareMods(
   resolved: ResolvedLoadOrder, fingerprints: Map<string, string>,
   previous: ModsManifest | null, gameRoot: string, gameVersion: string, ilspy: string | null,
   assets: string,
@@ -16,6 +24,7 @@ export function prepareMods(
   const changed: string[] = []
   let foldersChanged = false
   const paths = new Set<string>()
+  const jobs: DecompileJob[] = []
   const mods = resolved.ordered.map((mod, loadOrder): ManifestMod => {
     const next: ManifestMod = {
       ...mod, loadOrder, inProfile: true,
@@ -41,6 +50,7 @@ export function prepareMods(
       next.shadowedFiles = old.shadowedFiles
       next.assemblyHashes = old.assemblyHashes
       next.decompileWarnings = old.decompileWarnings
+      next.warnings = [...mod.warnings, ...(next.decompileWarnings ?? [])]
     } else {
       syncModTree(mod, dest)
       const files = computeEffectiveFiles(dest, next.activeFolders)
@@ -57,11 +67,36 @@ export function prepareMods(
           rmSync(join(dest, 'Source-decompiled', output), { force: true })
         }
       }
-      next.decompileWarnings = decompileMod(ilspy, assemblies, dest, gameRoot)
+      jobs.push({ next, baseWarnings: mod.warnings, assemblies, dest })
       changed.push(mod.packageId)
     }
-    next.warnings = [...mod.warnings, ...(next.decompileWarnings ?? [])]
     return next
   })
+
+  if (jobs.length > 0) {
+    const withDlls = jobs.filter(j => j.assemblies.length > 0).length
+    if (ilspy && withDlls > 0) {
+      console.error(`[sync] Checking/decompiling C# assemblies across ${withDlls} mod(s)...`)
+    }
+    let cursor = 0
+    let completedDllMods = 0
+    const concurrency = Math.min(availableParallelism(), 6)
+    const workers = Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
+      while (cursor < jobs.length) {
+        const job = jobs[cursor++]!
+        const warnings = await decompileMod(
+          ilspy,
+          job.assemblies,
+          job.dest,
+          gameRoot,
+          job.assemblies.length > 0 ? () => `[${++completedDllMods}/${withDlls}]` : undefined,
+        )
+        job.next.decompileWarnings = warnings
+        job.next.warnings = [...job.baseWarnings, ...warnings]
+      }
+    })
+    await Promise.all(workers)
+  }
+
   return { mods, changed, foldersChanged }
 }

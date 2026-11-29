@@ -196,6 +196,33 @@ describe('sync mod assets', () => {
     }
   })
 
+  test('deduplicates version warnings on active mods with unsupportedVersion', async () => {
+    const dist = await mkdtemp(join(tmpdir(), 'rimsage-dup-version-warn-'))
+    const profilePath = join(dist, 'profile.json')
+    try {
+      await write(profilePath, JSON.stringify({
+        name: 'warn-test',
+        base: 'core-only',
+        mods: ['epsilon.oldstyle'],
+        autoOrder: false,
+      }))
+      await run({ distRoot: dist, profilePath })
+      const db = new Database(join(dist, 'index.db'), { readonly: true })
+      try {
+        const epsilon = db
+          .query<ModsRow, [string]>('SELECT * FROM mods WHERE packageId = ?')
+          .get('epsilon.oldstyle')!
+        const warnings = JSON.parse(epsilon.warnings ?? '[]') as string[]
+        expect(warnings.some(w => w.startsWith('unsupportedVersion:'))).toBe(true)
+        expect(warnings.some(w => w.startsWith('version-unsupported:'))).toBe(false)
+      } finally {
+        db.close()
+      }
+    } finally {
+      await rmTemp(dist)
+    }
+  })
+
   const ilspy = findIlspycmd()
   test.skipIf(!ilspy)('decompiles effective assemblies into Source-decompiled (skips 0Harmony, ignores shadowed dlls)', async () => {
     await run({ full: true, ilspyCmd: ilspy })

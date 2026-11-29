@@ -236,7 +236,7 @@ describe('sync XML patch evaluation', () => {
         const detail = getDefDetails(db, name)
         expect(detail.structuredContent!.defs[0]).toMatchObject({ ...src, patchedBy: ['beta.mod'] })
         expect(searchDefs(db, name).structuredContent.results[0].packageId).toBe(src.packageId)
-        const ops = searchPatches(db, { defName: name }).structuredContent.results
+        const ops = searchPatches(db, { defName: name }).structuredContent!.results
         expect(ops).toHaveLength(1)
         expect(ops[0]).toMatchObject({ packageId: src.packageId, filePath: src.filePath, opClass })
         const refs = await findRefs(db, new PathSandbox(join(tempRoot, 'dist/assets')), name)

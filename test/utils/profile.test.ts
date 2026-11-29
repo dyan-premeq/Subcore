@@ -11,6 +11,7 @@ import {
   parseProfile,
   profileFromModsConfig,
   readPlayerActiveMods,
+  resolveSyncProfile,
 } from '../../src/utils/profile'
 
 describe('profile', () => {
@@ -120,5 +121,57 @@ describe('profile', () => {
       '1.6.4871',
     )
     expect(invalid).toContain('not a valid version')
+  })
+
+  test('resolveSyncProfile defaults to live ModsConfig, pins when profile exists, and rejects corrupt ModsConfig', async () => {
+    const dir = await mkdtemp(join(tmpdir(), 'subcore-resolve-profile-'))
+    const prevEnvProfile = process.env.SUBCORE_PROFILE
+    const prevEnvModsConfig = process.env.SUBCORE_MODS_CONFIG
+    delete process.env.SUBCORE_PROFILE
+    delete process.env.SUBCORE_MODS_CONFIG
+    try {
+      const pinnedPath = join(dir, 'subcore.profile.json')
+      const configPath = join(dir, 'ModsConfig.xml')
+      const otherConfigPath = join(dir, 'OtherModsConfig.xml')
+      await Bun.write(
+        configPath,
+        '<ModsConfigData><activeMods><li>ludeon.rimworld</li><li>live.mod</li></activeMods></ModsConfigData>',
+      )
+      await Bun.write(
+        otherConfigPath,
+        '<ModsConfigData><activeMods><li>ludeon.rimworld</li><li>override.mod</li></activeMods></ModsConfigData>',
+      )
+
+      // No pinned file -> uses live ModsConfig via env/discovery
+      process.env.SUBCORE_MODS_CONFIG = configPath
+      const live = resolveSyncProfile({ defaultProfilePath: pinnedPath })
+      expect(live.exists).toBe(false)
+      expect(live.profile.mods).toEqual(['live.mod'])
+      expect(live.profile.autoOrder).toBe(false)
+
+      // Pinned subcore.profile.json overrides ModsConfig when present
+      await Bun.write(
+        pinnedPath,
+        JSON.stringify({ name: 'pinned', base: 'all-dlc', mods: ['pinned.mod'], autoOrder: true }),
+      )
+      const pinned = resolveSyncProfile({ defaultProfilePath: pinnedPath })
+      expect(pinned.exists).toBe(true)
+      expect(pinned.profile.mods).toEqual(['pinned.mod'])
+
+      // Explicit modsConfigPath overrides defaultProfilePath when profilePath is omitted
+      const explicitConfig = resolveSyncProfile({ modsConfigPath: otherConfigPath, defaultProfilePath: pinnedPath })
+      expect(explicitConfig.exists).toBe(false)
+      expect(explicitConfig.profile.mods).toEqual(['override.mod'])
+
+      // Corrupt ModsConfig throws clearly
+      await Bun.write(otherConfigPath, '<broken>')
+      expect(() => resolveSyncProfile({ modsConfigPath: otherConfigPath })).toThrow('ModsConfig.xml')
+    } finally {
+      if (prevEnvProfile === undefined) delete process.env.SUBCORE_PROFILE
+      else process.env.SUBCORE_PROFILE = prevEnvProfile
+      if (prevEnvModsConfig === undefined) delete process.env.SUBCORE_MODS_CONFIG
+      else process.env.SUBCORE_MODS_CONFIG = prevEnvModsConfig
+      await rmTemp(dir)
+    }
   })
 })

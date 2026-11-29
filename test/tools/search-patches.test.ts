@@ -83,25 +83,27 @@ afterAll(() => {
 })
 
 describe('search_patches', () => {
-  test('no filters returns guidance instead of a full-table dump', () => {
+  test('no filters returns an MCP error instead of a full-table dump', () => {
     const result = searchPatches(db, {})
 
+    expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toBe(
       'Provide at least one filter: defName, packageId, or opClass.',
     )
-    expect(result.structuredContent).toEqual({ total: 0, results: [] })
+    expect(result.structuredContent).toBeUndefined()
   })
 
-  test('limit-only call (the residue of a stripped unknown key) also gets guidance', () => {
+  test('limit-only call (the residue of a stripped unknown key) also returns an MCP error', () => {
     // the F1 incident: {"target":"StorytellerDef"} stripped to {limit:50}
     const result = searchPatches(db, { limit: 10 })
 
+    expect(result.isError).toBe(true)
     expect(result.content[0]!.text).toContain('Provide at least one filter')
-    expect(result.structuredContent.total).toBe(0)
+    expect(result.structuredContent).toBeUndefined()
   })
 
   test('finds ops by defName with exact element matching (no prefix false-positives)', () => {
-    const { structuredContent } = searchPatches(db, { defName: 'Gun_A' })
+    const structuredContent = searchPatches(db, { defName: 'Gun_A' }).structuredContent!
     expect(structuredContent.total).toBe(2)
     expect(structuredContent.results.map(r => r.packageId).sort()).toEqual([
       'gamma.mod',
@@ -111,15 +113,15 @@ describe('search_patches', () => {
 
   test('underscore in defName matches literally, not as a LIKE single-char wildcard', () => {
     // 'Gun_A' must not match 'GunXA' — unescaped '_' is a LIKE wildcard for X
-    const { structuredContent } = searchPatches(db, { defName: 'Gun_A' })
+    const structuredContent = searchPatches(db, { defName: 'Gun_A' }).structuredContent!
     expect(structuredContent.results.map(r => r.targetDefs)).toEqual([['Gun_A'], ['Gun_A']])
   })
 
   test('filters by packageId and opClass (case-insensitive)', () => {
-    expect(searchPatches(db, { packageId: 'BETA.mod' }).structuredContent.total).toBe(2)
-    expect(searchPatches(db, { packageId: 'beta.mod', opClass: 'PatchOperationReplace' }).structuredContent.total).toBe(1)
+    expect(searchPatches(db, { packageId: 'BETA.mod' }).structuredContent!.total).toBe(2)
+    expect(searchPatches(db, { packageId: 'beta.mod', opClass: 'PatchOperationReplace' }).structuredContent!.total).toBe(1)
     expect(
-      searchPatches(db, { packageId: 'beta.mod', opClass: 'PatchOperationReplace' }).structuredContent
+      searchPatches(db, { packageId: 'beta.mod', opClass: 'PatchOperationReplace' }).structuredContent!
         .results[0]!.targetDefs,
     ).toEqual(['Gun_AB'])
   })
@@ -131,15 +133,16 @@ describe('search_patches', () => {
     expect(result.content[0]!.text).toContain('→ Gun_AB')
   })
 
-  test('empty result carries a defName-specific hint', () => {
+  test('empty result carries a defName-specific hint without isError', () => {
     const result = searchPatches(db, { defName: 'Unknown' })
-    expect(result.structuredContent.total).toBe(0)
+    expect(result.isError).toBeUndefined()
+    expect(result.structuredContent!.total).toBe(0)
     expect(result.content[0]!.text).toContain('No patch operations found')
     expect(result.content[0]!.text).toContain('matched or introduced this defName')
   })
 
   test('null-xpath container ops are returned with nullable xpath', () => {
     const result = searchPatches(db, { opClass: 'patchoperationfindmod' })
-    expect(result.structuredContent.results[0]!.xpath).toBeNull()
+    expect(result.structuredContent!.results[0]!.xpath).toBeNull()
   })
 })

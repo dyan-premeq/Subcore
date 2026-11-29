@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
-import { textResponse } from '../utils/mcp-response'
+import { textResponse, type StructuredToolResponse } from '../utils/mcp-response'
 import { searchPatchOps } from '../repositories/patches-repo'
 
 export interface SearchPatchesOptions {
@@ -28,15 +28,13 @@ export const searchPatchesOutputSchema = z.object({
 
 export type SearchPatchesStructured = z.infer<typeof searchPatchesOutputSchema>
 
-export function searchPatches(db: Database, options: SearchPatchesOptions = {}): ReturnType<
-  typeof textResponse
-> & { structuredContent: SearchPatchesStructured } {
+export function searchPatches(
+  db: Database,
+  options: SearchPatchesOptions = {},
+): StructuredToolResponse<SearchPatchesStructured> {
   // no filter -> zero WHERE -> full-table dump; refuse before touching the db
   if (!options.defName && !options.packageId && !options.opClass) {
-    return {
-      ...textResponse('Provide at least one filter: defName, packageId, or opClass.'),
-      structuredContent: { total: 0, results: [] },
-    }
+    return textResponse('Provide at least one filter: defName, packageId, or opClass.', true)
   }
 
   const results = searchPatchOps(

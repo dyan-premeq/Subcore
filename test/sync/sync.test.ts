@@ -199,21 +199,30 @@ test('schema replacement and retries publish consistent snapshots to an existing
   expect(findFilesContainingFragment(reader, 'testthing')).toEqual([])
 })
 
-test('only an explicit game-config request replaces the development profile', async () => {
+test('follows live ModsConfig.xml by default and pins when a profile file is used', async () => {
   await write('Data/Royalty/About/About.xml', '<ModMetaData><packageId>ludeon.rimworld.royalty</packageId></ModMetaData>')
   await use(['code.only'])
   const original = await Bun.file(profile).text()
   await write('ModsConfig.xml', '<ModsConfigData><activeMods><li>ludeon.rimworld</li><li>content.pack</li></activeMods></ModsConfigData>')
   await sync()
   expect(await Bun.file(profile).text()).toBe(original)
-  const opts = { fromGameConfig: true, modsConfigPath: join(game, 'ModsConfig.xml') }
-  expect(await sync(opts)).toMatchObject({ removedMods: ['code.only'], changedMods: ['content.pack'] })
-  expect(await Bun.file(profile).json()).toMatchObject({ base: 'core-only', mods: ['content.pack'] })
-  expect((await sync(opts)).status).toBe('up-to-date')
-  const saved = await Bun.file(profile).text()
+
+  const liveOpts = { profilePath: undefined, modsConfigPath: join(game, 'ModsConfig.xml') }
+  expect(await sync(liveOpts)).toMatchObject({ removedMods: ['code.only'], changedMods: ['content.pack'] })
+  expect(await Bun.file(profile).text()).toBe(original)
+  expect((await sync(liveOpts)).status).toBe('up-to-date')
+
+  reader = new Database(dbPath, { readonly: true })
+  expect(getModByPackageId(reader, 'content.pack')?.inProfile).toBe(1)
+  expect(getModByPackageId(reader, 'ludeon.rimworld.royalty')?.inProfile).toBe(0)
+
+  await write('ModsConfig.xml', '<ModsConfigData><activeMods><li>ludeon.rimworld</li><li>content.pack</li><li>code.only</li></activeMods></ModsConfigData>')
+  expect(await sync(liveOpts)).toMatchObject({ changedMods: ['code.only'] })
+  expect(getModByPackageId(reader, 'code.only')?.inProfile).toBe(1)
+
   await write('ModsConfig.xml', '<broken>')
-  await expect(sync(opts)).rejects.toThrow('ModsConfig.xml')
-  expect(await Bun.file(profile).text()).toBe(saved)
+  await expect(sync(liveOpts)).rejects.toThrow('ModsConfig.xml')
+  expect(getModByPackageId(reader, 'code.only')?.inProfile).toBe(1)
 })
 
 test('nested requirements and silent vanilla XML updates invalidate the XML layer', async () => {

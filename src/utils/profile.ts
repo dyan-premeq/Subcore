@@ -96,11 +96,10 @@ export function checkProfileGameVersion(
   return undefined
 }
 
-// #region ModsConfig snapshot (--from-game-config)
+// #region ModsConfig live profile
 
 /**
- * Parses the player's ModsConfig.xml <activeMods> order. This is a snapshot
- * source only — the dev-time load order always comes from the profile.
+ * Parses the player's ModsConfig.xml <activeMods> order.
  */
 export function parseModsConfig(xml: string): string[] {
   return activeModsFromXml(xml) ?? []
@@ -184,26 +183,55 @@ export function readPlayerActiveMods(modsConfigPath?: string): string[] | null {
   }
 }
 
-export async function snapshotProfileFromGameConfig(
-  outPath: string,
-  modsConfigPath?: string,
-  gameRoot?: string,
-): Promise<Profile> {
-  const active = readPlayerActiveMods(modsConfigPath)
+export function loadModsConfigProfile(configPath: string, gameRoot?: string): Profile {
+  if (!existsSync(configPath)) {
+    throw new Error(`Could not read ModsConfig.xml at ${configPath}.`)
+  }
+  let active: string[] | null
+  try {
+    active = activeModsFromXml(readFileSync(configPath, 'utf8'))
+  } catch {
+    active = null
+  }
   if (active === null) {
-    throw new Error('Could not read ModsConfig.xml. Set SUBCORE_MODS_CONFIG or pass --mods-config <path>.')
+    throw new Error(`Invalid ModsConfig.xml at ${configPath}.`)
   }
-
   const installed = gameRoot ? discoverBaseMods({ gameRoot }).map(mod => mod.packageId) : undefined
-  const profile = profileFromModsConfig(active, 'from-game-config', installed)
-  const json = JSON.stringify(profile, null, 2)
-  if (!existsSync(outPath) || readFileSync(outPath, 'utf8') !== json) {
-    await Bun.write(outPath, json)
+  return profileFromModsConfig(active, 'from-game-config', installed)
+}
+
+export interface ResolveSyncProfileOptions {
+  profilePath?: string
+  modsConfigPath?: string
+  gameRoot?: string
+  defaultProfilePath?: string
+}
+
+/**
+ * Resolves the active sync profile: uses an explicit/pinned profile JSON when
+ * configured, otherwise follows RimWorld's live ModsConfig.xml, falling back to
+ * vanilla-only when no ModsConfig.xml exists.
+ */
+export function resolveSyncProfile(options: ResolveSyncProfileOptions = {}): LoadedProfile {
+  if (options.profilePath !== undefined) {
+    if (existsSync(options.profilePath)) return loadProfile(options.profilePath)
+    if (options.modsConfigPath !== undefined) {
+      return { profile: loadModsConfigProfile(options.modsConfigPath, options.gameRoot), exists: false, warnings: [] }
+    }
+    return loadProfile(options.profilePath)
   }
-  console.error(
-    `Profile snapshot written to ${outPath} (${profile.mods.length} listed packages, autoOrder=false).`,
-  )
-  return profile
+  if (options.modsConfigPath !== undefined) {
+    return { profile: loadModsConfigProfile(options.modsConfigPath, options.gameRoot), exists: false, warnings: [] }
+  }
+  const pinnedPath = process.env.SUBCORE_PROFILE ?? options.defaultProfilePath ?? profilePathFromEnv()
+  if (process.env.SUBCORE_PROFILE !== undefined || existsSync(pinnedPath)) {
+    return loadProfile(pinnedPath)
+  }
+  const discoveredConfig = discoverModsConfigPath()
+  if (discoveredConfig) {
+    return { profile: loadModsConfigProfile(discoveredConfig, options.gameRoot), exists: false, warnings: [] }
+  }
+  return { profile: vanillaProfile(), exists: false, warnings: [] }
 }
 
 // #endregion

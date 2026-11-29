@@ -6,10 +6,10 @@ import { getMeta, setMeta } from '../repositories/meta-repo'
 import { importVanillaSource, importVanillaXml } from './vanilla'
 import type { ModsManifest } from '../types'
 import { findIlspycmd } from '../utils/decompile'
-import { distPath, gameRootFromEnv, profilePathFromEnv, workshopRootFromEnv } from '../utils/env'
+import { distPath, gameRootFromEnv, workshopRootFromEnv } from '../utils/env'
 import { resolveProfileOrder } from '../utils/load-order'
-import { discoverMods, inferWorkshopRoot, parseVersionTxt } from '../utils/mod-discovery'
-import { checkProfileGameVersion, loadProfile, snapshotProfileFromGameConfig } from '../utils/profile'
+import { discoverGameRoot, discoverMods, inferWorkshopRoot, parseVersionTxt } from '../utils/mod-discovery'
+import { checkProfileGameVersion, resolveSyncProfile } from '../utils/profile'
 import type { XmlPredicates } from '../utils/xml-conditions'
 import { digest, fingerprintMod, fingerprintVanilla, hashValues } from './fingerprints'
 import { refreshIndexes } from './indexes'
@@ -18,7 +18,6 @@ import type { JournalSnapshot, openJournal } from './ntfs-journal'
 
 export interface SyncOptions {
   gameRoot?: string
-  fromGameConfig?: boolean
   full?: boolean
   profilePath?: string
   modsConfigPath?: string
@@ -73,16 +72,20 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     const manifestPath = join(dist, 'mods-manifest.json')
     const manifestText = existsSync(manifestPath) ? readFileSync(manifestPath, 'utf8') : ''
     const prior: ModsManifest | null = manifestText ? JSON.parse(manifestText) : null
-    const root = options.gameRoot ?? gameRootFromEnv() ?? prior?.gameRoot ?? getMeta(db, 'game_root')
-    if (!root) throw new Error('First sync needs a game root. Pass gameRoot or set SUBCORE_GAME_ROOT.')
+    const root = options.gameRoot ?? gameRootFromEnv() ?? prior?.gameRoot ?? getMeta(db, 'game_root') ?? discoverGameRoot()
+    if (!root) {
+      throw new Error('Could not auto-detect RimWorld installation. Pass gameRoot or set SUBCORE_GAME_ROOT.')
+    }
     const gameRoot = resolve(root)
     const versionText = readFileSync(join(gameRoot, 'Version.txt'), 'utf8')
     const gameVersion = parseVersionTxt(versionText)
     if (!gameVersion) throw new Error('Invalid Version.txt in ' + gameRoot)
 
-    const profilePath = options.profilePath ?? profilePathFromEnv()
-    if (options.fromGameConfig) await snapshotProfileFromGameConfig(profilePath, options.modsConfigPath, gameRoot)
-    const { profile, warnings } = loadProfile(profilePath)
+    const { profile, warnings } = resolveSyncProfile({
+      profilePath: options.profilePath,
+      modsConfigPath: options.modsConfigPath,
+      gameRoot,
+    })
     for (const warning of warnings) console.warn('[profile] ' + warning)
     const versionWarning = checkProfileGameVersion(profile, gameVersion)
     if (versionWarning) console.warn('[profile] ' + versionWarning)
@@ -152,9 +155,12 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     if (journal) setMeta(db, 'sync_usn', journal.cursor)
     if (!full && state!.snapshot === snapshot) return finish()
 
-    for (const issue of resolved.issues) console.warn('[load-order] ' + issue.packageId + ': ' + issue.detail)
+    console.error(`[sync] RimWorld ${gameVersion} — syncing ${resolved.ordered.length} active packages (${full ? 'full' : 'incremental'})...`)
+    for (const issue of resolved.issues) {
+      if (issue.kind === 'not-found') console.warn('[sync] ' + issue.detail)
+    }
     const assets = join(dist, 'assets')
-    const { mods, changed, foldersChanged } = prepareMods(resolved, fingerprints, full ? null : prior,
+    const { mods, changed, foldersChanged } = await prepareMods(resolved, fingerprints, full ? null : prior,
       gameRoot, gameVersion, ilspy, assets)
     const active = new Set(mods.map(m => m.packageId))
     const manifest: ModsManifest = {
@@ -164,7 +170,7 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     const vanillaXml = full || state!.vanilla.xml !== vanilla.xml
     const vanillaSource = full || state!.vanilla.source !== vanilla.source
     if (vanillaXml) importVanillaXml(gameRoot, assets)
-    if (vanillaSource) importVanillaSource(gameRoot, assets, ilspy)
+    if (vanillaSource) await importVanillaSource(gameRoot, assets, ilspy)
 
     const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
     const modDirs = new Set(mods.map(m => pathKey(m.assetPath)))

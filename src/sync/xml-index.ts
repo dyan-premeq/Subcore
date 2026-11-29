@@ -59,8 +59,7 @@ export async function indexXml(
   // AddAllInMods visits each mod first, then all patch-created nodes in XML order.
   // A patch's mod remains its source even when it wins over a later-loaded mod.
   entries.sort((a, b) => Number(a.patchAdded) - Number(b.patchAdded))
-  const { resolved, issues } = processDefs(entries)
-  for (const issue of issues) console.warn('[def-resolver] ' + issue.detail)
+  const { resolved } = processDefs(entries)
   const winners = new Map<string, FinalDefInsertRow>()
   entries.forEach((entry, i) => {
     const { modId, loadOrder, filePath, defType } = entry
