@@ -208,14 +208,11 @@ bun run start:http
 
 ---
 
-## 开发与测试
+## 开发
 
 ```sh
 # 类型检查
 bun run type-check
-
-# 跑单元测试
-bun test
 
 # 用当前索引验证 XML Patch 求值回归
 bun run regression:patches

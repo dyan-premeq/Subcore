@@ -11,7 +11,7 @@
 //     Workshop + local Mods) without importing or evaluating — a full-corpus
 //     unsupported-custom audit against the <2% acceptance threshold.
 //
-// Not part of CI or `bun test` — run manually.
+// Run manually.
 
 import { Database } from 'bun:sqlite'
 import { Glob } from 'bun'

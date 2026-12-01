@@ -208,14 +208,11 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 
 ---
 
-## Development & Tests
+## Development
 
 ```sh
 # Type-check
 bun run type-check
-
-# Run test suite
-bun test
 
 # Validate XML patch evaluation against the current index
 bun run regression:patches
