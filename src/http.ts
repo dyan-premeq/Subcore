@@ -1,5 +1,11 @@
 import { serve } from 'bun'
-import { createMcpHandler } from '@modelcontextprotocol/server'
+import {
+  createMcpHandler,
+  hostHeaderValidationResponse,
+  localhostAllowedHostnames,
+  localhostAllowedOrigins,
+  originValidationResponse,
+} from '@modelcontextprotocol/server'
 import { createServer } from './server'
 
 const mcpHandler = createMcpHandler(createServer)
@@ -9,6 +15,12 @@ const httpServer = serve({
   routes: {
     '/health': Response.json({ status: 'ok' }),
     '/mcp': (req, bunServer) => {
+      // createMcpHandler doesn't validate Host/Origin; guard against DNS rebinding.
+      const rejected =
+        hostHeaderValidationResponse(req, localhostAllowedHostnames()) ??
+        originValidationResponse(req, localhostAllowedOrigins())
+      if (rejected) return rejected
+
       // streaming MCP responses can exceed the default request idle timeout.
       bunServer.timeout(req, 0)
 

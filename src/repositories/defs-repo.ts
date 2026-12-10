@@ -11,38 +11,38 @@ interface DefSourceRow {
 }
 
 export interface DefInsertRow extends DefSourceRow {
-  rawPayload: string
+  rawXml: string
 }
 
 export interface FinalDefInsertRow extends DefSourceRow {
   filePath: string
-  payload: string
+  xml: string
   changedBy: number[]
 }
 
 export function insertRawDefs(db: Database, rows: DefInsertRow[]): void {
   // Rows arrive in game order. A duplicate in the same mod keeps its first authored definition.
   const insert = db.prepare(`
-    INSERT INTO defs (defType, defName, modId, loadOrder, filePath, label, rawPayload)
+    INSERT INTO defs (defType, defName, modId, loadOrder, filePath, label, rawXml)
     VALUES (?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(defName, defType, modId) DO NOTHING
   `)
   db.transaction(() => {
     for (const row of rows) {
-      insert.run(row.defType, row.defName, row.modId, row.loadOrder, row.filePath, row.label, row.rawPayload)
+      insert.run(row.defType, row.defName, row.modId, row.loadOrder, row.filePath, row.label, row.rawXml)
     }
   })()
 }
 
 export function insertFinalDefs(db: Database, rows: FinalDefInsertRow[]): void {
   const insert = db.prepare(`
-    INSERT INTO final_defs (defType, defName, modId, loadOrder, filePath, label, payload, changedBy)
+    INSERT INTO final_defs (defType, defName, modId, loadOrder, filePath, label, xml, changedBy)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?)
   `)
   db.transaction(() => {
     for (const row of rows) {
       insert.run(row.defType, row.defName, row.modId, row.loadOrder, row.filePath, row.label,
-        row.payload, JSON.stringify(row.changedBy))
+        row.xml, JSON.stringify(row.changedBy))
     }
   })()
 }
@@ -86,7 +86,7 @@ export interface DefLineageRow {
 
 export interface DefDetailResultRow extends DefLineageRow {
   filePath: string | null
-  payload: string
+  xml: string
   changedBy: string | null
 }
 
@@ -106,7 +106,7 @@ export function getDefDetailsRows(
   if (options.mod) params.$mod = options.mod.toLowerCase()
   return db.query<DefDetailResultRow, SqlNamedParams>(`
     SELECT d.defType, m.packageId, d.loadOrder, d.filePath,
-           ${raw ? 'd.rawPayload AS payload, NULL AS changedBy' : 'd.payload, d.changedBy'}
+           ${raw ? 'd.rawXml AS xml, NULL AS changedBy' : 'd.xml, d.changedBy'}
     FROM ${raw ? 'defs' : 'final_defs'} d JOIN mods m ON m.modId = d.modId
     WHERE d.defName = $name
       ${defType ? 'AND d.defType = $type' : ''}

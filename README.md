@@ -16,7 +16,7 @@ Subcore reconstructs RimWorld's mod loading pipeline—resolving `LoadFolders.xm
 
 - [Bun](https://bun.com/) (bundled with SQLite 3.43+ and [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables) support)
 - [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg` on `PATH`)
-- Optional, for C# assembly decompilation: [ilspycmd](https://github.com/icsharpcode/ILSpy) (requires the .NET runtime, or place a prebuilt binary at `bin/ilspycmd.exe` on Windows / `bin/ilspycmd` on Linux & macOS). Without it, XML Defs and Patches still sync cleanly while C#/Harmony assembly decompilation is skipped with a warning:
+- Optional, for C# assembly decompilation (RimWorld 1.6 and 1.7 layouts): [ilspycmd](https://github.com/icsharpcode/ILSpy) (requires the .NET runtime, or place a prebuilt binary at `bin/ilspycmd.exe` on Windows / `bin/ilspycmd` on Linux & macOS). Without it, XML Defs and Patches still sync cleanly while C#/Harmony assembly decompilation is skipped with a warning:
   ```sh
   dotnet tool install -g ilspycmd
   ```
@@ -41,7 +41,7 @@ If RimWorld lives outside standard Steam libraries, pass the directory containin
 bun run sync "/path/to/RimWorld"
 ```
 
-> **Timing & storage**: On a 100+ mod pack, the first sync typically takes **several minutes** while decompiling C# assemblies (subsequent unchanged/incremental syncs finish in milliseconds to a few seconds). All copied files and `index.db` live solely under `<Subcore>/dist/` (roughly 150–300 MB for a large pack); RimWorld's install and Workshop folders are never modified.
+> **Timing & storage**: On a 100+ mod pack, the first sync typically takes **several minutes** while decompiling C# assemblies (subsequent unchanged/incremental syncs finish in milliseconds to a few seconds). `<Subcore>/dist/` stores only `index.db`, `mods-manifest.json`, and `decompiled/` (there is no copy of game or mod assets); XML and C# sources are read directly from the game and mod directories, which are never modified.
 > Decompiling RimWorld for mod development is permitted under the [RimWorld EULA](https://rimworldgame.com/eula).
 
 ---
@@ -61,7 +61,7 @@ Subcore follows your game's active mod list out of the box, and lets mod authors
 # Incremental sync (auto-detects RimWorld and follows ModsConfig.xml, or subcore.profile.json when present)
 bun run sync
 
-# Force a full re-import and rebuild of all indexes even when inputs are unchanged
+# Force a full resync and rebuild of all indexes even when inputs are unchanged
 bun run sync --full
 
 # Override input paths for a single run
@@ -139,6 +139,8 @@ bun run start:http
 # Exposes /mcp (Streamable HTTP) and /health
 ```
 
+The server binds to `127.0.0.1` and `/mcp` rejects requests whose `Host` or `Origin` header is not localhost (DNS rebinding protection).
+
 Then point your client at the local endpoint:
 
 ```json
@@ -176,14 +178,14 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 
 - **`read_csharp_symbol`** — Read a C# class, method, or field without knowing its file path (`FoodUtility`, `RimWorld.FoodUtility`, `QuestUtility.IsQuestLodger`, or explicit `memberName`). Resolves across vanilla code and decompiled mod assemblies.
 - **`search_source`** — Search across all XML and C# files with `scope` (`all`, `vanilla`, `mods`, or a `packageId`), `file_pattern`, and `loaded_only` filters. Plain identifiers use the FTS5 index; full regex falls back to `ripgrep`.
-- **`read_file`** — Read a specific file inside the asset sandbox by relative path and line range.
-- **`list_directory`** — Browse directories inside the asset sandbox.
+- **`read_file`** — Read a specific file from the game, mod, or decompiled sources by relative path and line range.
+- **`list_directory`** — Browse directories across those sources.
 
 ### Profile & Index Management
 
 - **`list_mods`** — Overview of active mods in the profile, load order, and dependency/compatibility warnings (`detail: true` + `page` or `packageId` for per-mod folders and asset counts).
-- **`sync_profile`** — Refresh imported assets and the index (follows RimWorld's active `ModsConfig.xml` by default, or `subcore.profile.json` when present).
-  - `full` *(default `false`)*: Force a fresh re-import and rebuild of all layers.
+- **`sync_profile`** — Refresh the index (follows RimWorld's active `ModsConfig.xml` by default, or `subcore.profile.json` when present).
+  - `full` *(default `false`)*: Force a full re-index of all layers.
   - `gameRoot` *(optional)*: Override Steam auto-detection / `SUBCORE_GAME_ROOT` / remembered installation path.
 
 ---
@@ -192,10 +194,10 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 
 ### Incremental Sync
 
-1. **Two-level input fingerprinting**: Sync hashes the game version, ordered development profile, metadata, and content directories (`About/`, `Defs/`, `Patches/`, `Source/`, `Assemblies/`, `Languages/`, `LoadFolders.xml` — skipping heavy binary assets like `Textures/` and `Sounds/`).
-2. **Windows NTFS USN fast path**: On Windows, when an accessible NTFS change journal is available, unchanged syncs verify in tens of milliseconds across separate CLI/MCP runs; if the journal is unavailable or its cursor rolled over, sync falls back automatically to a content scan.
+1. **Content-directory fingerprinting**: Sync hashes the game version, ordered development profile, metadata, and content directories (`About/`, `Defs/`, `Patches/`, `Source/`, `Assemblies/`, `Languages/`, `LoadFolders.xml` — skipping heavy binary assets like `Textures/` and `Sounds/`).
+2. **Portable stat-first fingerprints**: Files are compared by `(mtimeMs, ctimeMs, size)` and only re-read when that tuple changes — the same on Windows, Linux, and macOS (no NTFS USN journal).
 3. **Three-tier incremental updates**:
-   - Per-mod in-place asset sync and DLL-hash-cached decompilation.
+   - Per-mod decompilation with `ilspycmd -p` per type, for both vanilla and mods (RimWorld 1.6 and 1.7 layouts), cached by DLL hash.
    - Per-mod SQLite updates for `mods`, `csharp_index`, `harmony_patches`, and `source_fts` (`contentless_delete=1`). Pure load-order reordering preserves unchanged C#/Harmony/FTS rows.
    - Globally accurate XML evaluation (`defs` + `patches`) runs only when XML-contributing packages change content or order, a `LoadFolders.xml` selection switches, or a tracked `MayRequire` / `MayRequireAnyOf` / `PatchOperationFindMod` predicate changes outcome.
 4. **Transactional SQLite index updates**: All SQLite updates are committed atomically in a single WAL transaction (`BEGIN IMMEDIATE`) so connected read-only MCP clients continue querying consistent snapshots.
@@ -203,7 +205,7 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 ### RimWorld Pipeline Fidelity
 
 1. **Load-Order Accurate**: Supports topological sorting from `About.xml` rules (`autoOrder: true`) or exact player order (`autoOrder: false`).
-2. **Patch Before Inheritance**: Faithful to RimWorld's `LoadedModManager`, XML `PatchOperation` rules run on the raw unified Def tree before `XmlInheritance` resolves abstract parents and templates.
+2. **Patch Before Inheritance**: Faithful to RimWorld's `LoadedModManager`, XML `PatchOperation` rules run on the raw unified Def tree before `XmlInheritance` resolves abstract parents and templates. Both stages share one `libxml2-wasm` DOM, with no JSON round-trip in between.
 3. During XML indexing, sync reads each Def file once to record the authored versions and assemble the patch tree. After patches and inheritance, each surviving `(defType, defName)` records its **source file and patching mods**.
 
 ---

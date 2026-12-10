@@ -9,11 +9,7 @@ import type {
   ModSource,
 } from '../types'
 import { compareStrings } from './compare'
-import { XMLParser } from 'fast-xml-parser'
 import { XmlDocument, XmlElement } from 'libxml2-wasm'
-
-// Preserve dotted version strings such as 1.10.
-const metadataParser = new XMLParser({ parseTagValue: false, ignoreDeclaration: true })
 
 // Official package ids in ProductPackageIDs order (ModContentPack.cs:50-62).
 export const PRODUCT_PACKAGE_IDS = [
@@ -164,23 +160,23 @@ export function readModDir(
     warnings.push('missing packageId in About.xml; using directory name as packageId')
   }
 
-  const supportedVersions = parseStringList(meta?.supportedVersions?.li)
+  const supportedVersions = (meta?.supportedVersions ?? [])
     .map(parseVersionToken)
     .filter((v): v is string => v !== undefined)
 
   const mod: ModInfo = {
     packageId,
-    name: xmlText(meta?.name) || dirName,
-    author: xmlText(meta?.author) || undefined,
+    name: meta?.name || dirName,
+    author: meta?.author || undefined,
     source,
     rootPath,
     supportedVersions,
     loadFolders: parseLoadFoldersXmlRaw(rootPath),
     versionDirs: listVersionDirs(rootPath),
-    dependencies: parseDependencyList(meta?.modDependencies?.li),
-    loadAfter: parseStringList(meta?.loadAfter?.li),
-    loadBefore: parseStringList(meta?.loadBefore?.li),
-    incompatibleWith: parseStringList(meta?.incompatibleWith?.li),
+    dependencies: meta?.dependencies ?? [],
+    loadAfter: meta?.loadAfter ?? [],
+    loadBefore: meta?.loadBefore ?? [],
+    incompatibleWith: meta?.incompatibleWith ?? [],
     warnings,
     dataCategory: undefined,
   }
@@ -199,33 +195,92 @@ export function readModDir(
 
 // #region About.xml parsing
 
-type VersionEntry = { li?: unknown } | ''
-type VersionBlock = Record<string, VersionEntry | VersionEntry[]>
+/** Per-version blocks in document order: [normalized version key, parsed list]. */
+type VersionedList<T> = Array<[string, T[]]>
 
 interface AboutMetaData {
   packageId?: string
   name?: string
   author?: string
-  supportedVersions?: { li?: unknown }
-  modDependencies?: { li?: unknown }
-  loadAfter?: { li?: unknown }
-  loadBefore?: { li?: unknown }
-  incompatibleWith?: { li?: unknown }
-  modDependenciesByVersion?: VersionBlock
-  loadAfterByVersion?: VersionBlock
-  loadBeforeByVersion?: VersionBlock
-  incompatibleWithByVersion?: VersionBlock
+  supportedVersions: string[]
+  dependencies: ModDependency[]
+  loadAfter: string[]
+  loadBefore: string[]
+  incompatibleWith: string[]
+  dependenciesByVersion: VersionedList<ModDependency>
+  loadAfterByVersion: VersionedList<string>
+  loadBeforeByVersion: VersionedList<string>
+  incompatibleWithByVersion: VersionedList<string>
+}
+
+function childElements(el: XmlElement | undefined, name?: string): XmlElement[] {
+  const result: XmlElement[] = []
+  for (let node = el?.firstChild; node; node = node.next) {
+    if (node instanceof XmlElement && (name === undefined || node.name === name)) result.push(node)
+  }
+  return result
+}
+
+function childText(el: XmlElement | undefined, name: string): string | undefined {
+  return childElements(el, name)[0]?.content.trim()
+}
+
+function readStrings(el?: XmlElement): string[] {
+  return childElements(el, 'li').map(li => li.content.trim()).filter(v => v !== '')
+}
+
+function readDependencies(el?: XmlElement): ModDependency[] {
+  return childElements(el, 'li').flatMap(li => {
+    const packageId = childText(li, 'packageId')
+    if (!packageId) return []
+    const dep: ModDependency = { packageId: normalizePackageId(packageId) }
+    const displayName = childText(li, 'displayName')
+    if (displayName) dep.displayName = displayName
+    return [dep]
+  })
+}
+
+function readVersioned<T>(el: XmlElement | undefined, read: (block: XmlElement) => T[]): VersionedList<T> {
+  const result: VersionedList<T> = []
+  for (const block of childElements(el)) {
+    const key = normalizeVersionKey(block.name)
+    if (key !== undefined) result.push([key, read(block)])
+  }
+  return result
 }
 
 function parseAboutXml(xml: string, warnings: string[]): AboutMetaData | undefined {
+  let doc: XmlDocument
   try {
-    // 1.7 DirectXmlLoader.ItemFromXmlFile reads DocumentElement regardless of its name.
-    const parsed = metadataParser.parse(xml)
-    const key = Object.keys(parsed).find(key => !key.startsWith('?'))
-    return key === undefined ? undefined : parsed[key]
+    doc = XmlDocument.fromString(xml)
   } catch (error) {
     warnings.push(`failed to parse About.xml: ${String(error)}`)
     return undefined
+  }
+  try {
+    // 1.7 DirectXmlLoader.ItemFromXmlFile reads DocumentElement regardless of its name.
+    const root = doc.root
+    const field = (name: string) => childElements(root, name)[0]
+    // ModMetaData.Authors prefers non-empty <authors><li>...</li></authors>, falling back to <author>.
+    const authorsList = readStrings(field('authors'))
+    const authorEl = field('author')
+    const authors = authorsList.length > 0 ? authorsList : authorEl ? [authorEl.content.trim()] : []
+    return {
+      packageId: childText(root, 'packageId'),
+      name: childText(root, 'name'),
+      author: authors.filter(v => v !== '').join(', '),
+      supportedVersions: readStrings(field('supportedVersions')),
+      dependencies: readDependencies(field('modDependencies')),
+      loadAfter: readStrings(field('loadAfter')),
+      loadBefore: readStrings(field('loadBefore')),
+      incompatibleWith: readStrings(field('incompatibleWith')),
+      dependenciesByVersion: readVersioned(field('modDependenciesByVersion'), readDependencies),
+      loadAfterByVersion: readVersioned(field('loadAfterByVersion'), readStrings),
+      loadBeforeByVersion: readVersioned(field('loadBeforeByVersion'), readStrings),
+      incompatibleWithByVersion: readVersioned(field('incompatibleWithByVersion'), readStrings),
+    }
+  } finally {
+    doc.dispose()
   }
 }
 
@@ -247,28 +302,20 @@ function applyPerVersionData(
     : supported.filter(v => compareTuples(v, current) < 0)
         .sort((a, b) => compareTuples(b, a))[0]?.slice(0, 2).join('.')
 
-  const pick = (block?: VersionBlock) => {
-    if (!block) return undefined
+  // First matching block wins; an explicit empty block replaces the unversioned list.
+  const pick = <T>(blocks: VersionedList<T>): T[] | undefined => {
     for (const wanted of [version, fallback]) {
       if (!wanted) continue
-      const key = Object.keys(block).find(k => normalizeVersionKey(k) === wanted)
-      if (key !== undefined) {
-        const entry = block[key]
-        const first = Array.isArray(entry) ? entry[0] : entry
-        return first || {} // An explicit empty block replaces the unversioned list.
-      }
+      const block = blocks.find(([key]) => key === wanted)
+      if (block) return block[1]
     }
     return undefined
   }
 
-  const deps = pick(meta.modDependenciesByVersion)
-  if (deps !== undefined) mod.dependencies = parseDependencyList(deps.li)
-  const after = pick(meta.loadAfterByVersion)
-  if (after !== undefined) mod.loadAfter = parseStringList(after.li)
-  const before = pick(meta.loadBeforeByVersion)
-  if (before !== undefined) mod.loadBefore = parseStringList(before.li)
-  const incompatible = pick(meta.incompatibleWithByVersion)
-  if (incompatible !== undefined) mod.incompatibleWith = parseStringList(incompatible.li)
+  mod.dependencies = pick(meta.dependenciesByVersion) ?? mod.dependencies
+  mod.loadAfter = pick(meta.loadAfterByVersion) ?? mod.loadAfter
+  mod.loadBefore = pick(meta.loadBeforeByVersion) ?? mod.loadBefore
+  mod.incompatibleWith = pick(meta.incompatibleWithByVersion) ?? mod.incompatibleWith
 }
 
 // #endregion
@@ -335,45 +382,6 @@ export function normalizePackageId(id: string): string {
 /** Lowercase + strip "|postfix" (the game's ignorePostfix matching). */
 export function packageIdNoSuffix(id: string): string {
   return normalizePackageId(id).split('|')[0]
-}
-
-/**
- * Coerces an XML node to display text. Handles <authors><li>A</li><li>B</li>
- * lists (the game joins them for display) and attribute-less scalars.
- */
-function xmlText(value: unknown): string {
-  if (value === null || value === undefined) return ''
-  if (typeof value === 'string') return value.trim()
-  if (typeof value === 'number' || typeof value === 'boolean') return String(value)
-  if (Array.isArray(value)) return value.map(xmlText).filter(Boolean).join(', ')
-  if (typeof value === 'object') {
-    const node = value as Record<string, unknown>
-    if ('#text' in node) return xmlText(node['#text'])
-    if ('li' in node) return xmlText(node.li)
-  }
-  return ''
-}
-
-function parseStringList(li: unknown): string[] {
-  if (li === undefined || li === null) return []
-  const items = Array.isArray(li) ? li : [li]
-  return items.map(v => String(v).trim()).filter(v => v !== '')
-}
-
-function parseDependencyList(li: unknown): ModDependency[] {
-  if (li === undefined || li === null) return []
-  const items = Array.isArray(li) ? li : [li]
-  return items.flatMap(item => {
-    if (!item || typeof item !== 'object') return []
-    const node = item as Record<string, unknown>
-    const packageId = typeof node.packageId === 'string' ? node.packageId.trim() : ''
-    if (packageId === '') return []
-    const dep: ModDependency = { packageId: normalizePackageId(packageId) }
-    if (typeof node.displayName === 'string' && node.displayName.trim() !== '') {
-      dep.displayName = node.displayName.trim()
-    }
-    return [dep]
-  })
 }
 
 // 1.7 VersionControl.TryParseVersionString parses only the first two Int32 components.

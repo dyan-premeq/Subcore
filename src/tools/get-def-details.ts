@@ -1,6 +1,5 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
-import { buildXml } from '../utils/xml-utils'
 import { textResponse, type StructuredToolResponse } from '../utils/mcp-response'
 import {
   getDefDetailsRows,
@@ -63,8 +62,7 @@ export function getDefDetails(
     return chain
   })
   const packageIds = options.view === 'raw' ? null : getPackageIdMap(db)
-  const defs = rows.map(({ defType, packageId, loadOrder, filePath, payload, changedBy }) => {
-    const xml = buildXml({ [defType]: JSON.parse(payload) })
+  const defs = rows.map(({ defType, packageId, loadOrder, filePath, xml, changedBy }) => {
     const heading = '[' + packageId + '] (loadOrder ' + loadOrder + ')'
     const source = { defType, packageId, loadOrder, filePath, xml }
     if (!packageIds) {

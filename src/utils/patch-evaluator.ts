@@ -8,7 +8,15 @@ import {
 } from 'libxml2-wasm'
 import { readFile } from 'node:fs/promises'
 import type { AssetFileRef } from './asset-scan'
-import { isMayRequireSatisfied } from './def-resolver'
+import {
+  childElement,
+  childElements,
+  cloneTreeNode,
+  copyElementInto,
+  directChildText,
+  isMayRequireSatisfied,
+  meaningfulChildren,
+} from './def-resolver'
 
 // #region Public interface
 
@@ -31,6 +39,12 @@ export interface PatchOpRecord extends NodeOrigin {
   /** defNames of the defs this op selected or introduced (backfilled for reverse lookup) */
   targetDefs: string[]
   status: PatchOpStatus
+}
+
+export interface SurvivingDefNode extends NodeOrigin {
+  element: XmlElement
+  patchAdded: boolean
+  changedBy: number[]
 }
 
 export interface PatchEvaluatorOptions {
@@ -58,8 +72,8 @@ interface NodeOrigin {
  * semantics. Builds the unified `<Defs>` tree exactly like
  * LoadedModManager.CombineIntoUnifiedXML (same-name defs coexist, no
  * merging), applies every patch in game order (XPath 1.0 via libxml2-wasm,
- * matching System.Xml.XmlDocument.SelectNodes), then serializes each def
- * back to XML text at the pipeline boundary.
+ * matching System.Xml.XmlDocument.SelectNodes), and exposes the surviving
+ * top-level `XmlElement`s directly for DOM-native inheritance resolution.
  *
  * All "is it active" judgments (FindMod) run against the dev profile, never
  * against the player's ModsConfig.
@@ -117,21 +131,23 @@ export class PatchEvaluator {
    */
   async buildTree(
     files: AssetFileRef[],
-    onFile?: (ref: AssetFileRef, xml: string) => void,
+    onFile?: (ref: AssetFileRef, defs: XmlElement[], root: XmlElement) => void,
   ): Promise<void> {
     for (const ref of files) {
-      const parsed = await this.parseXmlDoc(ref, 'Defs')
-      if (!parsed) continue
+      const fileDoc = await this.parseXmlDoc(ref, 'Defs')
+      if (!fileDoc) continue
       try {
-        onFile?.(ref, parsed.xml)
         const { modId, loadOrder, filePath } = ref
         const source = { modId, loadOrder, filePath, patchAdded: false }
-        for (const child of childElements(parsed.doc.root)) {
+        const importedDefs: XmlElement[] = []
+        for (const child of childElements(fileDoc.root)) {
           const imported = copyElementInto(child, name => this.defsRoot.addElement(name))
           this.nodeSource.set(nodePtr(imported), source)
+          importedDefs.push(imported)
         }
+        onFile?.(ref, importedDefs, fileDoc.root)
       } finally {
-        parsed.doc.dispose()
+        fileDoc.dispose()
       }
     }
   }
@@ -146,9 +162,8 @@ export class PatchEvaluator {
    */
   async applyPatches(files: AssetFileRef[]): Promise<void> {
     for (const ref of files) {
-      const parsed = await this.parseXmlDoc(ref, 'Patch')
-      if (!parsed) continue
-      const fileDoc = parsed.doc
+      const fileDoc = await this.parseXmlDoc(ref, 'Patch')
+      if (!fileDoc) continue
       try {
         if (this.options.onMayRequire) this.collectListMayRequires(fileDoc.root)
         for (const opEl of childElements(fileDoc.root)) {
@@ -172,9 +187,8 @@ export class PatchEvaluator {
    */
   async collectPatchMetadata(files: AssetFileRef[]): Promise<void> {
     for (const ref of files) {
-      const parsed = await this.parseXmlDoc(ref, 'Patch')
-      if (!parsed) continue
-      const fileDoc = parsed.doc
+      const fileDoc = await this.parseXmlDoc(ref, 'Patch')
+      if (!fileDoc) continue
       try {
         for (const opEl of childElements(fileDoc.root)) {
           if (opEl.name !== 'Operation') continue
@@ -770,7 +784,7 @@ export class PatchEvaluator {
     return value
   }
 
-  private async parseXmlDoc(ref: AssetFileRef, expectedRoot: string) {
+  private async parseXmlDoc(ref: AssetFileRef, expectedRoot: string): Promise<XmlDocument | null> {
     let text: string
     try {
       text = await readFile(ref.absPath, 'utf8')
@@ -793,7 +807,7 @@ export class PatchEvaluator {
         doc.dispose()
         return null
       }
-      return { doc, xml: text }
+      return doc
     } catch (error) {
       doc.dispose()
       console.warn(`[patch-evaluator] XML parse failed for ${ref.filePath}: ${error}`)
@@ -803,15 +817,15 @@ export class PatchEvaluator {
 
   // #endregion
 
-  // #region Serialization (pipeline boundary to the JSON layer)
+  // #region Surviving DOM nodes (valid until dispose())
 
-  /** One surviving XML element per entry, in unified document order. */
-  *serialize() {
-    for (const node of childElements(this.defsRoot)) {
-      const ptr = nodePtr(node)
+  /** Surviving top-level Def elements in unified document order. */
+  *survivingNodes(): Generator<SurvivingDefNode> {
+    for (const element of childElements(this.defsRoot)) {
+      const ptr = nodePtr(element)
       yield {
         ...this.nodeSource.get(ptr)!,
-        xml: node.toString({ format: false }),
+        element,
         changedBy: [...(this.changedDefs.get(ptr) ?? [])],
       }
     }
@@ -857,77 +871,9 @@ function filterOutDescendants<T extends XmlTreeNode>(nodes: T[]): T[] {
   })
 }
 
-function childElements(el: XmlElement): XmlElement[] {
-  const out: XmlElement[] = []
-  for (let child = el.firstChild; child; child = child.next) {
-    if (child instanceof XmlElement) out.push(child)
-  }
-  return out
-}
-
-function childElement(el: XmlElement, name: string): XmlElement | null {
-  for (let child = el.firstChild; child; child = child.next) {
-    if (child instanceof XmlElement && child.name === name) return child
-  }
-  return null
-}
-
 function childText(el: XmlElement, name: string): string | null {
   const child = childElement(el, name)
   return child ? child.content : null
-}
-
-function directChildText(el: XmlElement, name: string): string | null {
-  return childElement(el, name)?.content.trim() ?? null
-}
-
-/**
- * Significant children of an element, mirroring RimWorld's
- * XmlReaderSettings { IgnoreWhitespace = true, IgnoreComments = true }.
- */
-function meaningfulChildren(el: XmlElement): XmlTreeNode[] {
-  const out: XmlTreeNode[] = []
-  for (let child = el.firstChild; child; child = child.next) {
-    if (child instanceof XmlElement || child instanceof XmlCData) {
-      out.push(child)
-    } else if (child instanceof XmlText && child.content.trim() !== '') {
-      out.push(child)
-    }
-  }
-  return out
-}
-
-interface NodeSink {
-  element(name: string): XmlElement
-  text(content: string): XmlText
-  cdata(content: string): XmlCData
-}
-
-function cloneTreeNode(src: XmlTreeNode, sink: NodeSink): XmlTreeNode | null {
-  if (src instanceof XmlElement) return copyElementInto(src, name => sink.element(name))
-  if (src instanceof XmlText) return src.content.trim() !== '' ? sink.text(src.content) : null
-  if (src instanceof XmlCData) return sink.cdata(src.content)
-  return null
-}
-
-function copyElementInto(src: XmlElement, create: (name: string) => XmlElement): XmlElement {
-  const dst = create(src.name)
-  const nsDecls = src.nsDeclarations
-  for (const [prefix, uri] of Object.entries(nsDecls)) {
-    dst.addNsDeclaration(uri, prefix || undefined)
-  }
-  if (src.prefix) dst.prefix = src.prefix
-  for (const attr of src.attrs) {
-    dst.setAttr(attr.name, attr.value, attr.prefix || undefined)
-  }
-  for (const child of meaningfulChildren(src)) {
-    cloneTreeNode(child, {
-      element: name => dst.addElement(name),
-      text: content => dst.addText(content),
-      cdata: content => dst.addCData(content),
-    })
-  }
-  return dst
 }
 
 /** All PatchOperation classes the interpreter implements (lowercase). */

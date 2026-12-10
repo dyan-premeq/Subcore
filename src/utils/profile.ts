@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join } from 'node:path'
+import { XmlDocument, XmlElement } from 'libxml2-wasm'
 import type { Profile } from '../types'
 import { modsConfigFromEnv, profilePathFromEnv } from './env'
 import {
@@ -9,7 +10,6 @@ import {
   normalizePackageId,
   parseVersionTuple,
 } from './mod-discovery'
-import { parser } from './xml-utils'
 
 const VANILLA_PROFILE_NAME = 'vanilla-only'
 
@@ -99,20 +99,29 @@ export function checkProfileGameVersion(
 // #region ModsConfig live profile
 
 function activeModsFromXml(xml: string): string[] | null {
-  let parsed: unknown
+  let doc: XmlDocument
   try {
-    parsed = parser.parse(xml, true)
+    doc = XmlDocument.fromString(xml)
   } catch {
     return null
   }
-  const root = parsed as Record<string, unknown>
-  // game writes <ModsConfigData><activeMods>…; accept <data> too
-  const data = (root.data ?? root.ModsConfigData ?? root) as Record<string, unknown>
-  const activeMods = data.activeMods as { li?: unknown } | undefined
-  if (activeMods === undefined) return null
-  const li = activeMods.li
-  const items = li === undefined ? [] : Array.isArray(li) ? li : [li]
-  return items.map(v => normalizePackageId(String(v))).filter(v => v !== '')
+  try {
+    // game writes <ModsConfigData><activeMods>…; accept <data> or any root element too
+    let activeMods: XmlElement | undefined
+    for (let node = doc.root.firstChild; node && !activeMods; node = node.next) {
+      if (node instanceof XmlElement && node.name === 'activeMods') activeMods = node
+    }
+    if (!activeMods) return null
+    const ids: string[] = []
+    for (let node = activeMods.firstChild; node; node = node.next) {
+      if (!(node instanceof XmlElement) || node.name !== 'li') continue
+      const id = normalizePackageId(node.content)
+      if (id !== '') ids.push(id)
+    }
+    return ids
+  } finally {
+    doc.dispose()
+  }
 }
 
 /**

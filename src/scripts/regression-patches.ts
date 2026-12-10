@@ -68,6 +68,10 @@ async function reportWorkshopCorpus(): Promise<void> {
     const stats = evaluator.stats()
     const total = Object.values(stats).reduce((a, b) => a + b, 0)
     console.log(`\nStatic scan of ${files} files, ${total} operations:\n`)
+    if (total === 0) {
+      console.log('No patch operations found.')
+      return
+    }
     for (const [status, n] of Object.entries(stats)) {
       if (n === 0) continue
       console.log(`  ${status.padEnd(20)} ${String(n).padStart(7)}  (${((n / total) * 100).toFixed(2)}%)`)
@@ -75,10 +79,8 @@ async function reportWorkshopCorpus(): Promise<void> {
 
     const unsupported = stats['unsupported-custom'] ?? 0
     const rate = (unsupported / total) * 100
-    // framework-specific custom classes (e.g. Combat Extended's
-    // MakeGunCECompatible, spread across hundreds of CE-compat patch files)
-    // are a known deviation, not an interpreter gap — the per-class view
-    // separates them from genuinely unsupported standard operations
+    // per-class breakdown shows which custom classes (often mod-framework
+    // PatchOperations) make up the rate
     const byClass = new Map<string, number>()
     for (const record of evaluator.opRecords) {
       if (record.status !== 'unsupported-custom') continue
@@ -86,19 +88,11 @@ async function reportWorkshopCorpus(): Promise<void> {
     }
 
     console.log(
-      `\nunsupported-custom rate: ${rate.toFixed(2)}% total — top custom classes:`,
+      `\nunsupported-custom rate: ${rate.toFixed(2)}% (${unsupported}/${total}) — ${rate < 2 ? 'PASS' : 'FAIL'} (<2%)\ntop custom classes:`,
     )
     for (const [opClass, n] of [...byClass.entries()].sort((a, b) => b[1] - a[1]).slice(0, 10)) {
       console.log(`  ${opClass} ×${n}`)
     }
-
-    const largest = [...byClass.values()].reduce((max, n) => Math.max(max, n), 0)
-    const rest = unsupported - largest
-    const restRate = (rest / total) * 100
-    console.log(
-      `\nexcluding the single largest custom class: ${rest} ops (${restRate.toFixed(2)}%) — ` +
-        `${restRate < 2 ? 'PASS' : 'FAIL'} (<2%; that class is a mod framework's own PatchOperation, a known deviation)`,
-    )
   } finally {
     evaluator.dispose()
   }

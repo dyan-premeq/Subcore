@@ -6,7 +6,7 @@
 
 import type { Database } from 'bun:sqlite'
 
-export const SCHEMA_VERSION = 10
+export const SCHEMA_VERSION = 11
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -32,7 +32,7 @@ CREATE TABLE IF NOT EXISTS defs (
   loadOrder  INTEGER NOT NULL,
   label      TEXT,
   filePath   TEXT,
-  rawPayload JSON NOT NULL,
+  rawXml     TEXT NOT NULL,
   PRIMARY KEY (defName, defType, modId)
 );
 
@@ -66,7 +66,7 @@ CREATE TABLE IF NOT EXISTS final_defs (
   loadOrder INTEGER NOT NULL,
   filePath  TEXT NOT NULL,
   label     TEXT,
-  payload   JSON NOT NULL,
+  xml       TEXT NOT NULL,
   changedBy TEXT NOT NULL,
   PRIMARY KEY (defType, defName)
 );

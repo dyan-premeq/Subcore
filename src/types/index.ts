@@ -1,23 +1,5 @@
 import type { SQLQueryBindings } from 'bun:sqlite'
 
-type Primitive = string | number | boolean | null | undefined
-
-export type XmlNode = Primitive | XmlNode[] | { [key: string]: XmlNode }
-
-export type XmlObject = Record<string, XmlNode>
-
-export interface Def extends XmlObject {
-  defType?: string
-  defName?: string
-  label?: string
-  '@_Name'?: string
-  '@_ParentName'?: string
-  '@_Abstract'?: string
-  '@_Inherit'?: string
-  '@_MayRequire'?: string
-  '@_MayRequireAnyOf'?: string
-}
-
 export interface CsharpIndexRow {
   typeName: string
   filePath: string

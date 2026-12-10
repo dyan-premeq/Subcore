@@ -16,7 +16,7 @@ Subcore 是一个给 RimWorld Mod 开发用的 MCP Server，基于 [**realloon/R
 
 - [Bun](https://bun.com/)（内置 SQLite 3.43+，需要支持 [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables)）
 - [ripgrep](https://github.com/BurntSushi/ripgrep)（确保 `rg` 在 `PATH` 中）
-- 反编译 DLL 用（可选）：[ilspycmd](https://github.com/icsharpcode/ILSpy)（通过下述 `dotnet tool` 全局安装需要本机具备 `.NET` 运行时；也可直接把独立可执行文件放在 `bin/ilspycmd.exe`（Windows）或 `bin/ilspycmd`（Linux/macOS））。未安装时依然可以正常同步和排查 XML Def 与补丁冲突，只是跳过 C#/Harmony 程序集反编译并给出警告：
+- 反编译 DLL 用（可选，支持 RimWorld 1.6 与 1.7 目录结构）：[ilspycmd](https://github.com/icsharpcode/ILSpy)（通过下述 `dotnet tool` 全局安装需要本机具备 `.NET` 运行时；也可直接把独立可执行文件放在 `bin/ilspycmd.exe`（Windows）或 `bin/ilspycmd`（Linux/macOS））。未安装时依然可以正常同步和排查 XML Def 与补丁冲突，只是跳过 C#/Harmony 程序集反编译并给出警告：
   ```sh
   dotnet tool install -g ilspycmd
   ```
@@ -41,7 +41,7 @@ bun run sync
 bun run sync "/path/to/RimWorld"
 ```
 
-> **耗时与存储说明**：百模组级别的整合包首次全量同步需反编译原版与 Mod DLL，通常需要**数分钟**（之后无改动时几十毫秒跳过，单 Mod 改动增量同步通常只需数秒）。所有复制的资产与 `index.db` 均只存放在 `<Subcore>/dist/` 下（百模组环境约占 150–300 MB），不会修改游戏本体或创意工坊目录。
+> **耗时与存储说明**：百模组级别的整合包首次全量同步需反编译原版与 Mod DLL，通常需要**数分钟**（之后无改动时几十毫秒跳过，单 Mod 改动增量同步通常只需数秒）。`<Subcore>/dist/` 下只存放 `index.db`、`mods-manifest.json` 和 `decompiled/`（不再复制游戏或 Mod 资产）；XML 和 C# 源码直接从游戏与 Mod 目录读取，这些目录不会被修改。
 > 根据 [RimWorld EULA](https://rimworldgame.com/eula)，为开发 Mod 反编译游戏代码是允许的。
 
 ---
@@ -61,7 +61,7 @@ Subcore 默认实时跟随你游戏/启动器里当前的 Mod 列表，不需要
 # 增量同步（自动探测环世界并实时跟随 ModsConfig.xml；若有 subcore.profile.json 则按它走）
 bun run sync
 
-# 强制全量重新导入并重建所有索引
+# 强制全量重同步并重建所有索引
 bun run sync --full
 
 # 单次运行临时指定路径
@@ -139,6 +139,8 @@ bun run start:http
 # 提供 /mcp（Streamable HTTP）和 /health 接口
 ```
 
+服务只绑定 `127.0.0.1`，且 `/mcp` 会拒绝 `Host` 或 `Origin` 头不是 localhost 的请求（防 DNS rebinding）。
+
 然后把客户端指向这个地址：
 
 ```json
@@ -182,8 +184,8 @@ bun run start:http
 ### Profile 与索引管理
 
 - **`list_mods`** — 查看当前 profile 里有哪些 Mod、加载顺序以及依赖/兼容警告（`detail: true` + `page` 或传单个 `packageId` 可看详细目录和资产计数）。
-- **`sync_profile`** — 刷新导入资产和索引（默认实时跟随游戏 `ModsConfig.xml`，存在 `subcore.profile.json` 时按锁定配置走）：
-  - `full`（默认 `false`）：强制全量重导入和重建索引。
+- **`sync_profile`** — 刷新索引（默认实时跟随游戏 `ModsConfig.xml`，存在 `subcore.profile.json` 时按锁定配置走）：
+  - `full`（默认 `false`）：强制全量重建索引。
   - `gameRoot`（可选）：临时指定 RimWorld 安装目录（未指定时自动探测或使用记忆路径）。
 
 ---
@@ -193,9 +195,9 @@ bun run start:http
 ### 增量同步
 
 1. **按内容目录算指纹**：同步时会哈希游戏版本、排序后的 profile、元数据以及实际代码/配置目录（`About/`、`Defs/`、`Patches/`、`Source/`、`Assemblies/`、`Languages/`、`LoadFolders.xml`），跳过 `Textures/` 和 `Sounds/` 这些大体积二进制素材。
-2. **Windows NTFS USN 快速跳过**：在 Windows 上如果能读取 NTFS 变更日志，没有文件改动时几十毫秒就能确认跳过；权限不够或日志滚动失效时会自动回退到普通扫描。
+2. **跨平台 stat 优先指纹**：按 `(mtimeMs, ctimeMs, size)` 比较文件，只有这个三元组变化才重新读取内容，Windows、Linux、macOS 行为一致（不依赖 NTFS USN 日志）。
 3. **分层局部更新**：
-   - 单个 Mod 改动时，只重新导入和反编译有变化的 Mod（DLL 哈希没变会复用旧的反编译结果）。
+   - 单个 Mod 改动时，只重新反编译有变化的 Mod：原版和 Mod 都按类型逐个调用 `ilspycmd -p`（兼容 RimWorld 1.6 / 1.7 目录结构），DLL 哈希没变会复用旧结果。
    - `mods`、`csharp_index`、`harmony_patches` 和 `source_fts`（`contentless_delete=1`）按 Mod 增量替换；只是调整加载顺序时不会重算这些表。
    - 只有涉及 XML 的包内容或顺序变了、`LoadFolders.xml` 命中的版本目录变了，或者 `MayRequire` / `MayRequireAnyOf` / `PatchOperationFindMod` 的判断结果变了，才会重跑全局 XML 求值。
 4. **单事务索引提交**：资产原位增量同步，SQLite 变更在单个 WAL 写事务（`BEGIN IMMEDIATE`）里一次性提交，正在查库的只读 MCP 客户端始终读取一致的快照。
@@ -203,7 +205,7 @@ bun run start:http
 ### 贴合 RimWorld 加载规则
 
 1. **加载顺序**：既支持按 `About.xml` 的 `loadAfter` / `loadBefore` / 依赖自动拓扑排序，也支持 `autoOrder: false` 原样照搬玩家顺序。
-2. **先 Patch 后继承**：和 RimWorld 的 `LoadedModManager` 一致，先在原始 Def 树上按顺序跑完 `PatchOperation`，再做 `XmlInheritance` 继承展开。
+2. **先 Patch 后继承**：和 RimWorld 的 `LoadedModManager` 一致，先在原始 Def 树上按顺序跑完 `PatchOperation`，再做 `XmlInheritance` 继承展开。两个阶段共用同一份 `libxml2-wasm` DOM，中间不经过 JSON 转换。
 3. 构建 XML 索引时，Subcore 读取每个 Def 文件一次，记录原文并构建补丁使用的 XML 树。补丁与继承完成后，索引按 `(defType, defName)` 保存最终定义，并记录其**来源文件和修改它的 Mod**。
 
 ---
