@@ -11,10 +11,10 @@ import {
 } from './mod-discovery'
 import { parser } from './xml-utils'
 
-export const VANILLA_PROFILE_NAME = 'vanilla-only'
+const VANILLA_PROFILE_NAME = 'vanilla-only'
 
 /** Behavior when no profile file exists: vanilla Data only, no community mods. */
-export function vanillaProfile(): Profile {
+function vanillaProfile(): Profile {
   return {
     name: VANILLA_PROFILE_NAME,
     base: 'all-dlc',
@@ -31,7 +31,7 @@ export interface LoadedProfile {
 }
 
 /** Loads the profile file (env SUBCORE_PROFILE or <repo>/subcore.profile.json). */
-export function loadProfile(path = profilePathFromEnv()): LoadedProfile {
+function loadProfile(path = profilePathFromEnv()): LoadedProfile {
   if (!existsSync(path)) {
     return { profile: vanillaProfile(), exists: false, warnings: [] }
   }
@@ -46,7 +46,7 @@ export function loadProfile(path = profilePathFromEnv()): LoadedProfile {
   return { profile: parseProfile(raw, warnings), exists: true, warnings }
 }
 
-export function parseProfile(raw: unknown, warnings: string[] = []): Profile {
+function parseProfile(raw: unknown, warnings: string[] = []): Profile {
   if (!raw || typeof raw !== 'object') {
     warnings.push('profile is not an object; using vanilla-only')
     return vanillaProfile()
@@ -98,13 +98,6 @@ export function checkProfileGameVersion(
 
 // #region ModsConfig live profile
 
-/**
- * Parses the player's ModsConfig.xml <activeMods> order.
- */
-export function parseModsConfig(xml: string): string[] {
-  return activeModsFromXml(xml) ?? []
-}
-
 function activeModsFromXml(xml: string): string[] | null {
   let parsed: unknown
   try {
@@ -126,7 +119,7 @@ function activeModsFromXml(xml: string): string[] | null {
  * Snapshots the player's active mod list into a profile draft: original order
  * preserved (autoOrder=false), vanilla base stripped from mods.
  */
-export function profileFromModsConfig(activePackageIds: string[], name = 'from-game-config', installedBase?: string[]): Profile {
+function profileFromModsConfig(activePackageIds: string[], name = 'from-game-config', installedBase?: string[]): Profile {
   const vanilla = new Set<string>(PRODUCT_PACKAGE_IDS)
   const active = activePackageIds.map(normalizePackageId)
   const partialBase = installedBase?.some(id => vanilla.has(id) && !active.includes(id) && id !== PRODUCT_PACKAGE_IDS[0])
@@ -145,7 +138,7 @@ export function profileFromModsConfig(activePackageIds: string[], name = 'from-g
  * - Linux:   $XDG_CONFIG_HOME (default ~/.config), then unity3d/Ludeon Studios/RimWorld by Ludeon Studios/Config/ModsConfig.xml
  * - macOS:   ~/Library/Application Support/RimWorld/Config/ModsConfig.xml
  */
-export function discoverModsConfigPath(platform = process.platform): string | undefined {
+function discoverModsConfigPath(platform = process.platform): string | undefined {
   const override = modsConfigFromEnv()
   if (override) return override
 
@@ -173,17 +166,7 @@ export function discoverModsConfigPath(platform = process.platform): string | un
   return existsSync(path) ? path : undefined
 }
 
-export function readPlayerActiveMods(modsConfigPath?: string): string[] | null {
-  const path = modsConfigPath ?? discoverModsConfigPath()
-  if (!path || !existsSync(path)) return null
-  try {
-    return activeModsFromXml(readFileSync(path, 'utf8'))
-  } catch {
-    return null
-  }
-}
-
-export function loadModsConfigProfile(configPath: string, gameRoot?: string): Profile {
+function loadModsConfigProfile(configPath: string, gameRoot?: string): Profile {
   if (!existsSync(configPath)) {
     throw new Error(`Could not read ModsConfig.xml at ${configPath}.`)
   }

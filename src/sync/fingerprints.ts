@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, statSync } from 'node:fs'
 import { join, relative } from 'node:path'
 import { modContentTree } from './mod-assets'
-import { VANILLA_ASSEMBLIES } from './vanilla'
+import { resolveManagedDir, VANILLA_ASSEMBLIES } from './vanilla'
 import type { ModInfo } from '../types'
 import { listXmlFiles } from '../utils/load-folders'
 import { compareStrings } from '../utils/compare'
@@ -77,9 +77,10 @@ export function statVanilla(gameRoot: string, mods: ModInfo[]): VanillaStatFinge
     const stat = statSync(path)
     return [relative(gameRoot, path).replaceAll('\\', '/'), stat.mtimeMs, stat.ctimeMs, stat.size]
   })
+  const managedDir = resolveManagedDir(gameRoot)
   const assemblies: [string, number, number, number][] = []
   for (const name of VANILLA_ASSEMBLIES) {
-    const path = join(gameRoot, name + '.dll')
+    const path = join(managedDir, name + '.dll')
     if (!existsSync(path)) continue
     const stat = statSync(path)
     assemblies.push([name, stat.mtimeMs, stat.ctimeMs, stat.size])
@@ -96,9 +97,10 @@ export function fingerprintVanillaXml(gameRoot: string, mods: ModInfo[]): string
 }
 
 export function fingerprintVanillaSource(gameRoot: string): string {
+  const managedDir = resolveManagedDir(gameRoot)
   const assemblies: [string, string][] = []
   for (const name of VANILLA_ASSEMBLIES) {
-    const path = join(gameRoot, name + '.dll')
+    const path = join(managedDir, name + '.dll')
     if (!existsSync(path)) continue
     assemblies.push([name, digest(readFileSync(path))])
   }

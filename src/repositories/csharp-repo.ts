@@ -3,8 +3,8 @@ import type { SqlNamedParams } from '../types'
 
 export interface CsharpInsertRow {
   typeName: string
+  /** Virtual posix path ('Source/...', 'Mods/<pkg>/...') */
   filePath: string
-  /** dist/assets-relative posix path ('Source/...', 'Mods/<pkg>/...') */
   startLine: number
   modId: number | null
 }
@@ -43,7 +43,7 @@ export function findCsharpTypes(db: Database, typeName: string): CsharpSearchRow
       FROM csharp_index c
       LEFT JOIN mods m ON m.modId = c.modId
       WHERE c.typeName = $typeName
-      ORDER BY c.filePath
+      ORDER BY c.filePath, c.startLine
     `,
     )
     .all({ $typeName: typeName })

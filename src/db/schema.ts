@@ -6,7 +6,7 @@
 
 import type { Database } from 'bun:sqlite'
 
-export const SCHEMA_VERSION = 9
+export const SCHEMA_VERSION = 10
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -43,7 +43,7 @@ CREATE TABLE IF NOT EXISTS csharp_index (
   filePath  TEXT,
   startLine INTEGER,
   modId     INTEGER,          -- owning mods row; NULL = vanilla decompiled root
-  PRIMARY KEY (typeName, filePath)
+  PRIMARY KEY (typeName, filePath, startLine)
 );
 
 CREATE INDEX IF NOT EXISTS idx_csharp_mod ON csharp_index(modId);

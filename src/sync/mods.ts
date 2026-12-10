@@ -3,7 +3,7 @@ import { availableParallelism } from 'node:os'
 import { basename, join } from 'node:path'
 import { decompileMod } from './mod-assets'
 import type { ManifestMod, ModsManifest, ResolvedLoadOrder } from '../types'
-import { HARMONY_LIBRARIES } from '../utils/decompile'
+import { HARMONY_LIBRARIES, resolveAssemblyOutputNames } from '../utils/decompile'
 import { computeEffectiveAssemblies, computeEffectiveFiles, selectLoadFolders } from '../utils/load-folders'
 import { escapePackageDirName } from '../utils/mod-discovery'
 import { digest, type ModFingerprint } from './fingerprints'
@@ -48,12 +48,19 @@ export async function prepareMods(
     const sameFolders = old && JSON.stringify(old.activeFolders) === JSON.stringify(next.activeFolders)
     if (old && !sameFolders) foldersChanged = true
     const decompiledOut = join(decompiledDir, next.assetPath)
-    const hadDecompilableDlls = Boolean(
-      ilspy &&
-      old?.assemblyHashes &&
-      Object.keys(old.assemblyHashes).some(dll => !HARMONY_LIBRARIES.has(basename(dll).toLowerCase())),
+    const oldAssemblies = old?.assemblyHashes ? Object.keys(old.assemblyHashes) : []
+    const oldOutputNames = resolveAssemblyOutputNames(oldAssemblies)
+    const expectedDirs = ilspy
+      ? oldAssemblies
+          .filter(dll => !HARMONY_LIBRARIES.has(basename(dll).toLowerCase()))
+          .map(dll => join(decompiledOut, oldOutputNames.get(dll)!))
+      : []
+    const decompiledReady = expectedDirs.length === 0 || (
+      Boolean(old?.decompileWarnings?.length)
+        ? existsSync(decompiledOut)
+        : expectedDirs.every(dir => existsSync(dir))
     )
-    if (sameFolders && old.fingerprint === next.fingerprint && (!hadDecompilableDlls || existsSync(decompiledOut))) {
+    if (sameFolders && old.fingerprint === next.fingerprint && decompiledReady) {
       next.effectiveFiles = old.effectiveFiles
       next.shadowedFiles = old.shadowedFiles
       next.assemblyHashes = old.assemblyHashes
@@ -64,14 +71,14 @@ export async function prepareMods(
       next.effectiveFiles = files.effective
       next.shadowedFiles = files.shadowed
       const assemblies = computeEffectiveAssemblies(mod.rootPath, next.activeFolders)
+      const outputNames = resolveAssemblyOutputNames(assemblies)
       next.assemblyHashes = {}
       for (const dll of assemblies) {
         const hash = digest(readFileSync(join(mod.rootPath, dll)))
         next.assemblyHashes[dll] = hash
-        const output = basename(dll).replace(/\.dll$/i, '.decompiled.cs')
-        const unique = assemblies.filter(p => basename(p).toLowerCase() === basename(dll).toLowerCase()).length === 1
-        if (!unique || old?.assemblyHashes?.[dll] !== hash) {
-          rmSync(join(decompiledOut, output), { force: true })
+        const asmName = outputNames.get(dll)!
+        if (old?.assemblyHashes?.[dll] !== hash) {
+          rmSync(join(decompiledOut, asmName), { recursive: true, force: true })
         }
       }
       jobs.push({ next, baseWarnings: mod.warnings, assemblies, sourceRoot: mod.rootPath, outDir: decompiledOut })
