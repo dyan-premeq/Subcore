@@ -6,7 +6,7 @@
 
 import type { Database } from 'bun:sqlite'
 
-export const SCHEMA_VERSION = 8
+export const SCHEMA_VERSION = 9
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -16,6 +16,7 @@ CREATE TABLE IF NOT EXISTS mods (
   packageId     TEXT UNIQUE NOT NULL,
   name          TEXT,
   source        TEXT NOT NULL,
+  rootPath      TEXT NOT NULL DEFAULT '',
   assetPath     TEXT NOT NULL,
   loadOrder     INTEGER NOT NULL,
   inProfile     INTEGER NOT NULL DEFAULT 0,
@@ -87,7 +88,7 @@ CREATE TABLE IF NOT EXISTS harmony_patches (
 
 CREATE INDEX IF NOT EXISTS idx_harmony_mod ON harmony_patches(modId);
 
--- find_refs file-level prefilter: contentless FTS5 over every text file under dist/assets.
+-- find_refs file-level prefilter: contentless FTS5 over active corpus text files.
 -- Token class (alnum + '_') mirrors rg's \b so a per-token AND is a superset of rg hits.
 CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
   body, content='', contentless_delete=1, detail=none,
@@ -95,7 +96,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
 );
 CREATE TABLE IF NOT EXISTS source_files (
   id   INTEGER PRIMARY KEY,   -- = source_fts rowid
-  path TEXT UNIQUE NOT NULL   -- posix, relative to dist/assets (same form as csharp_index.filePath)
+  path TEXT UNIQUE NOT NULL   -- virtual posix path (same form as csharp_index.filePath)
 );
 `
 

@@ -1,6 +1,5 @@
 import { file } from 'bun'
 import type { Database } from 'bun:sqlite'
-import { join } from 'node:path'
 import { z } from 'zod'
 import { textResponse } from '../utils/mcp-response'
 import { PathSandbox } from '../utils/path-sandbox'
@@ -179,7 +178,14 @@ async function querySource(
 
   const byGroup = new Map<string, SourceHit[]>()
   for (const relativePath of findFilesContaining(db, name)) {
-    const lines = (await file(join(sandbox.basePath, relativePath)).text()).split(/\r?\n/)
+    let text: string
+    try {
+      text = await file(sandbox.validateAndResolve(relativePath)).text()
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
+    const lines = text.split(/\r?\n/)
     const tracker = relativePath.endsWith('.xml') ? new XmlPathTracker() : null
     lines.forEach((text, index) => {
       const masked = tracker?.mask(text) ?? text
@@ -198,13 +204,8 @@ async function querySource(
   const groups = [...byGroup.entries()]
     .sort(([a], [b]) => groupRank(a) - groupRank(b) || (a < b ? -1 : a > b ? 1 : 0))
     .map(([group, hits]) => {
-      // Languages/ (DefInjected etc.) hits rank last so the per-group sample
-      // shows defs, patches and code before translation noise.
-      const sorted = hits.sort(
-        (a, b) =>
-          Number(a.file.includes('/Languages/')) -
-            Number(b.file.includes('/Languages/')) ||
-          (a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line),
+      const sorted = hits.sort((a, b) =>
+        a.file < b.file ? -1 : a.file > b.file ? 1 : a.line - b.line,
       )
       return {
         group,
@@ -274,9 +275,10 @@ class XmlPathTracker {
   }
 }
 
-/** Layer group for a sandbox-relative path: Defs/, Source/, Mods/<pkg>, or itself. */
+/** Layer group for a virtual path: Defs/, Patches/, Source/, Mods/<pkg>, or itself. */
 function groupKey(file: string): string {
   if (file.startsWith('Defs/')) return 'Defs/'
+  if (file.startsWith('Patches/')) return 'Patches/'
   if (file.startsWith('Source/')) return 'Source/'
   if (file.startsWith('Mods/')) {
     const rest = file.slice('Mods/'.length)
@@ -288,14 +290,15 @@ function groupKey(file: string): string {
 
 function groupRank(group: string): number {
   if (group === 'Defs/') return 0
-  if (group === 'Source/') return 1
-  if (group.startsWith('Mods/')) return 2
-  return 3
+  if (group === 'Patches/') return 1
+  if (group === 'Source/') return 2
+  if (group.startsWith('Mods/')) return 3
+  return 4
 }
 
 /** search_source scope that drills into this group. */
 function groupScope(group: string): string {
-  if (group === 'Defs/' || group === 'Source/') return 'vanilla'
+  if (group === 'Defs/' || group === 'Patches/' || group === 'Source/') return 'vanilla'
   if (group.startsWith('Mods/')) return group.slice('Mods/'.length)
   return 'all'
 }

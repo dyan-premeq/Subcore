@@ -2,7 +2,6 @@ import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
 import { PathSandbox } from './utils/path-sandbox'
 import { readDb } from './utils/db'
-import { assetsPath } from './utils/env'
 import { searchSource } from './tools/search-source'
 import { readFile } from './tools/read-file'
 import { listDirectory, listDirectoryOutputSchema } from './tools/list-directory'
@@ -17,7 +16,6 @@ import pkg from '../package.json'
 
 const name = 'subcore'
 const version = pkg.version
-const sandbox = new PathSandbox(assetsPath)
 
 const instructions = `Subcore indexes a local RimWorld install plus a dev profile of mods. Queries read the last published index.
 
@@ -106,12 +104,14 @@ function registerTools(server: McpServer) {
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ query, file_pattern, case_sensitive, scope, loaded_only, limit }) =>
-      searchSource(readDb(), sandbox, query, case_sensitive, file_pattern, {
+    ({ query, file_pattern, case_sensitive, scope, loaded_only, limit }) => {
+      const db = readDb()
+      return searchSource(db, PathSandbox.fromDb(db), query, case_sensitive, file_pattern, {
         scope,
         loadedOnly: loaded_only,
         limit,
-      }),
+      })
+    },
   )
 
   // tool: read file
@@ -145,7 +145,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ path, start_line, line_count }) =>
-      readFile(sandbox, path, start_line, line_count),
+      readFile(PathSandbox.fromDb(readDb()), path, start_line, line_count),
   )
 
   // tool: list dir
@@ -171,7 +171,7 @@ function registerTools(server: McpServer) {
       outputSchema: listDirectoryOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ path, limit }) => listDirectory(sandbox, path, limit),
+    ({ path, limit }) => listDirectory(PathSandbox.fromDb(readDb()), path, limit),
   )
 
   // tool：get def details
@@ -284,8 +284,10 @@ function registerTools(server: McpServer) {
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ symbol, memberName, file_path }) =>
-      readCsharpSymbol(readDb(), assetsPath, symbol, memberName, file_path),
+    ({ symbol, memberName, file_path }) => {
+      const db = readDb()
+      return readCsharpSymbol(db, PathSandbox.fromDb(db), symbol, memberName, file_path)
+    },
   )
 
   // tool: list mods
@@ -418,7 +420,10 @@ function registerTools(server: McpServer) {
       outputSchema: findRefsOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ name }) => findRefs(readDb(), sandbox, name),
+    ({ name }) => {
+      const db = readDb()
+      return findRefs(db, PathSandbox.fromDb(db), name)
+    },
   )
 
   server.registerTool(

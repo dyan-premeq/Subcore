@@ -1,12 +1,12 @@
-import { copyFileSync, mkdirSync, readdirSync, rmSync, statSync, utimesSync } from 'node:fs'
+import { readdirSync } from 'node:fs'
 import { basename, extname, join } from 'node:path'
 import type { ModInfo } from '../types'
 import { normalizeFolderPath } from '../utils/load-folders'
 import { decompileAssembliesAsync } from '../utils/decompile'
 
-/** Content copied at each declared or legacy load root. */
-const COPY_DIRS = ['About', 'Defs', 'Patches', 'Source', 'Assemblies', 'Languages'] as const
-type ContentDir = (typeof COPY_DIRS)[number]
+/** Content sections visited at each declared or legacy load root for fingerprinting. */
+const CONTENT_DIRS = ['About', 'Defs', 'Patches', 'Source', 'Assemblies', 'Languages'] as const
+type ContentDir = (typeof CONTENT_DIRS)[number]
 
 const ALLOWED_EXTS: Record<ContentDir, readonly string[]> = {
   About: ['.xml'],
@@ -21,7 +21,7 @@ const IGNORED_SOURCE_DIRS = new Set(['bin', 'obj'])
 
 const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
 
-/** The copy and the fingerprint must visit exactly the same source tree. */
+/** Visits a mod's content tree for deterministic fingerprinting. */
 export function* modContentTree(mod: ModInfo) {
   const folders = new Set(['.', 'Common', ...mod.versionDirs].map(pathKey))
   for (const entries of Object.values(mod.loadFolders)) {
@@ -45,7 +45,7 @@ export function* modContentTree(mod: ModInfo) {
       const name = entry.name
       const child = relative === '.' ? name : relative + '/' + name
       const contentDir = !section && folders.has(pathKey(relative))
-        ? COPY_DIRS.find(dir => dir === 'About' ? name.toLowerCase() === 'about' : pathKey(dir) === pathKey(name)) ?? null
+        ? CONTENT_DIRS.find(dir => dir === 'About' ? name.toLowerCase() === 'about' : pathKey(dir) === pathKey(name)) ?? null
         : null
       const destName = contentDir ?? name
       if (entry.isDirectory()) {
@@ -73,41 +73,19 @@ export function* modContentTree(mod: ModInfo) {
   yield* walk('.', '', null)
 }
 
-/** Sync a mod's content tree in place, preserving Source-decompiled for unchanged DLLs. */
-export function syncModTree(mod: ModInfo, destRoot: string): void {
-  for (const dir of modContentTree(mod)) {
-    const destDir = join(destRoot, dir.destDir)
-    mkdirSync(destDir, { recursive: true })
-    const keep = new Map(dir.entries.map(e => [pathKey(e.destName), e.directory]))
-    if (!dir.destDir) keep.set(pathKey('Source-decompiled'), true)
-    for (const old of readdirSync(destDir, { withFileTypes: true })) {
-      if (keep.get(pathKey(old.name)) !== old.isDirectory()) {
-        rmSync(join(destDir, old.name), { recursive: true, force: true })
-      }
-    }
-    for (const { name, destName, directory } of dir.entries) {
-      if (directory) continue
-      const src = join(dir.srcDir, name)
-      const dest = join(destDir, destName)
-      copyFileSync(src, dest)
-      const source = statSync(src)
-      utimesSync(dest, source.atime, source.mtime)
-    }
-  }
-}
-
 export async function decompileMod(
   ilspyCmd: string | null,
   assemblies: string[],
-  destRoot: string,
+  sourceRoot: string,
+  outDir: string,
   gameRoot: string,
   progressTag?: () => string,
 ): Promise<string[]> {
-  const stats = await decompileAssembliesAsync(ilspyCmd, assemblies, destRoot, false, gameRoot)
+  const stats = await decompileAssembliesAsync(ilspyCmd, assemblies, sourceRoot, outDir, false, gameRoot)
   const tag = progressTag ? ` ${progressTag()}` : ''
   if (stats.decompiled || stats.failed.length) {
     const skippedNote = stats.skipped ? `, ${stats.skipped} skipped` : ''
-    console.error(`[decompile]${tag} ${basename(destRoot)}: ${stats.decompiled} decompiled, ${stats.unchanged} unchanged${skippedNote}, ${stats.failed.length} failed.`)
+    console.error(`[decompile]${tag} ${basename(outDir)}: ${stats.decompiled} decompiled, ${stats.unchanged} unchanged${skippedNote}, ${stats.failed.length} failed.`)
   }
   if (!ilspyCmd && assemblies.length) return ['assemblies not decompiled (ilspycmd not installed)']
   return stats.failed.length

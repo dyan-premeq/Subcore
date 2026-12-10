@@ -5,6 +5,7 @@ export interface ModInsertRow {
   packageId: string
   name: string | null
   source: ModSource
+  rootPath: string
   assetPath: string
   loadOrder: number
   inProfile: boolean
@@ -16,18 +17,18 @@ export interface ModInsertRow {
 export function replaceMods(db: Database, rows: ModInsertRow[]): void {
   const insert = db.prepare(`
     INSERT INTO mods (
-      packageId, name, source, assetPath, loadOrder, inProfile,
+      packageId, name, source, rootPath, assetPath, loadOrder, inProfile,
       activeFolders, warnings, dataCategory
     ) VALUES (
-      $packageId, $name, $source, $assetPath, $loadOrder, $inProfile,
+      $packageId, $name, $source, $rootPath, $assetPath, $loadOrder, $inProfile,
       $activeFolders, $warnings, $dataCategory
     )
     ON CONFLICT(packageId) DO UPDATE SET
-      name=excluded.name, source=excluded.source, assetPath=excluded.assetPath,
-      loadOrder=excluded.loadOrder, inProfile=excluded.inProfile,
+      name=excluded.name, source=excluded.source, rootPath=excluded.rootPath,
+      assetPath=excluded.assetPath, loadOrder=excluded.loadOrder, inProfile=excluded.inProfile,
       activeFolders=excluded.activeFolders, warnings=excluded.warnings, dataCategory=excluded.dataCategory
-    WHERE (name,source,assetPath,loadOrder,inProfile,activeFolders,warnings,dataCategory)
-      IS NOT (excluded.name,excluded.source,excluded.assetPath,excluded.loadOrder,excluded.inProfile,
+    WHERE (name,source,rootPath,assetPath,loadOrder,inProfile,activeFolders,warnings,dataCategory)
+      IS NOT (excluded.name,excluded.source,excluded.rootPath,excluded.assetPath,excluded.loadOrder,excluded.inProfile,
               excluded.activeFolders,excluded.warnings,excluded.dataCategory)
   `)
 
@@ -37,6 +38,7 @@ export function replaceMods(db: Database, rows: ModInsertRow[]): void {
         $packageId: row.packageId,
         $name: row.name,
         $source: row.source,
+        $rootPath: row.rootPath,
         $assetPath: row.assetPath,
         $loadOrder: row.loadOrder,
         $inProfile: row.inProfile ? 1 : 0,
@@ -72,6 +74,7 @@ export function insertFromManifest(db: Database, manifest: ModsManifest): void {
       packageId: mod.packageId,
       name: mod.name,
       source: mod.source,
+      rootPath: mod.rootPath,
       assetPath: mod.assetPath,
       loadOrder: mod.loadOrder,
       inProfile: mod.inProfile,
@@ -91,6 +94,7 @@ export function insertFromManifest(db: Database, manifest: ModsManifest): void {
       packageId: extra.packageId,
       name: extra.name,
       source: extra.source,
+      rootPath: extra.rootPath,
       assetPath: '',
       loadOrder: -1,
       inProfile: false,

@@ -1,5 +1,6 @@
 import { file } from 'bun'
 import { existsSync } from 'node:fs'
+import { stat } from 'node:fs/promises'
 import { PathSandbox } from '../utils/path-sandbox'
 import { textResponse } from '../utils/mcp-response'
 
@@ -11,6 +12,10 @@ export async function readFile(
 ) {
   try {
     const fullPath = sandbox.validateAndResolve(path)
+    const info = await stat(fullPath)
+    if (info.isDirectory()) {
+      throw Object.assign(new Error(`Path is a directory: ${path}`), { code: 'EISDIR' })
+    }
     const lines = (await file(fullPath).text()).split(/\r?\n/)
     const totalLines = lines.length
 
@@ -36,15 +41,15 @@ export async function readFile(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
-      if (!existsSync(sandbox.basePath)) {
+      if (sandbox.mounts.length === 0 || !sandbox.mounts.some(m => existsSync(m.realDir))) {
         throw new Error(
-          'Subcore assets not found (dist/assets is missing). Call the "sync_profile" tool or run "bun run sync" first.',
+          'Subcore source mounts not found. Call the "sync_profile" tool or run "bun run sync" first.',
         )
       }
       throw new Error(`File not found: ${path}`)
     }
     if (fsError.code === 'EISDIR') {
-      throw new Error(`Path is a directory: ${path}. Use \`list_directory\` instead.`)
+      throw new Error(`Path is a directory: ${path || '/'}. Use \`list_directory\` instead.`)
     }
     throw error
   }

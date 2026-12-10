@@ -22,7 +22,7 @@ export interface CsharpIndexRow {
   typeName: string
   filePath: string
   startLine: number
-  /** owning mods row; null = vanilla decompiled root (assets/Source) */
+  /** owning mods row; null = vanilla decompiled root (Source/...) */
   modId: number | null
 }
 
@@ -101,7 +101,7 @@ export interface ResolvedLoadOrder {
 export interface ManifestMod extends ModInfo {
   loadOrder: number
   inProfile: boolean
-  /** dist/assets-relative root ('' for builtin/dlc, 'Mods/<pkg>' for mods) */
+  /** virtual root ('' for builtin/dlc, 'Mods/<pkg>' for mods) */
   assetPath: string
   /** selected load folders, descending in-mod priority ('.' = mod root) */
   activeFolders: string[]
@@ -132,6 +132,7 @@ export interface ModsRow {
   packageId: string
   name: string | null
   source: ModSource
+  rootPath: string
   assetPath: string
   loadOrder: number
   inProfile: number

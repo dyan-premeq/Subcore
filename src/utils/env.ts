@@ -3,7 +3,7 @@ import { join } from 'node:path'
 export const root = join(import.meta.dir, '../../')
 export const distPath = join(root, 'dist')
 
-export const assetsPath = join(distPath, 'assets')
+export const decompiledPath = join(distPath, 'decompiled')
 export const indexDbPath = join(distPath, 'index.db')
 export const modsManifestPath = join(distPath, 'mods-manifest.json')
 

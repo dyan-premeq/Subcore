@@ -1,51 +1,95 @@
 import { spawn, Glob } from 'bun'
 import type { Database } from 'bun:sqlite'
 import { existsSync } from 'node:fs'
-import { basename, join, posix } from 'node:path'
-import { PathSandbox } from '../utils/path-sandbox'
-import { textResponse } from '../utils/mcp-response'
-import { readManifest } from '../utils/manifest'
-import { escapePackageDirName } from '../utils/mod-discovery'
+import { join, posix, resolve, sep } from 'node:path'
+import { getModByPackageId, listProfileMods } from '../repositories/mods-repo'
 import { findFilesContainingFragment } from '../repositories/source-fts-repo'
 import type { ModsManifest } from '../types'
+import { readManifest } from '../utils/manifest'
+import { textResponse } from '../utils/mcp-response'
+import { PathSandbox, type VirtualRoot } from '../utils/path-sandbox'
 
 const MAX_OUTPUT_SIZE = 100 * 1024
 const MAX_RESULT_LINES = 400
 const STDERR_CAPTURE_SIZE = 8 * 1024
-const SANDBOX_ROOT_DIRS = new Set(['defs', 'patches', 'source', 'mods', 'data'])
+const MAX_RG_CMD_CHARS = 20_000
+const SANDBOX_ROOT_DIRS = new Set(['defs', 'patches', 'source', 'mods'])
+
+const isWin = process.platform === 'win32'
+const pathKey = (p: string) => (isWin ? p.toLowerCase() : p)
 
 export type SearchScope = 'vanilla' | 'mods' | 'all' | string
-
-function normalizeFilePattern(
-  sandboxRoot: string,
-  scope: SearchScope,
-  filePattern: string | undefined,
-): string | undefined {
-  if (!filePattern || filePattern.startsWith('!')) return filePattern
-  const clean = filePattern.replaceAll('\\', '/').replace(/^\.?\/+/, '')
-  if (!clean.includes('/')) return clean
-  const firstSeg = clean.slice(0, clean.indexOf('/'))
-  if (firstSeg === '*' || firstSeg === '**') return clean
-  const lower = firstSeg.toLowerCase()
-  if (scope === 'all' || scope === 'vanilla') {
-    if (SANDBOX_ROOT_DIRS.has(lower) || existsSync(join(sandboxRoot, firstSeg))) {
-      return clean
-    }
-  } else if (lower === 'mods') {
-    return clean
-  }
-  return `**/${clean}`
-}
 
 export interface SearchSourceOptions {
   /** 'vanilla' | 'mods' | 'all' (default) | a packageId */
   scope?: SearchScope
-  /** true = restrict to the manifest's active-corpus files (default false) */
+  /** true = restrict to the active-corpus files (default false) */
   loadedOnly?: boolean
   /** max result lines; clamped to MAX_RESULT_LINES (400) */
   limit?: number
-  /** injectable for tests; defaults to dist/mods-manifest.json */
+  /** injectable override; read at most once on loadedOnly rg fallback */
   manifest?: ModsManifest | null
+}
+
+type VirtualFilter = (virtualPath: string) => boolean
+
+function normalizeFilePattern(
+  scope: SearchScope,
+  filePattern: string | undefined,
+): string | undefined {
+  if (!filePattern) return undefined
+  const negated = filePattern.startsWith('!')
+  const raw = negated ? filePattern.slice(1) : filePattern
+  const clean = raw.replaceAll('\\', '/').replace(/^\.?\/+/, '')
+  if (!clean) return undefined
+  if (!clean.includes('/')) return negated ? `!${clean}` : clean
+
+  const firstSeg = clean.slice(0, clean.indexOf('/'))
+  if (firstSeg === '*' || firstSeg === '**') return negated ? `!${clean}` : clean
+
+  const lowerFirst = firstSeg.toLowerCase()
+  const lowerScope = scope.toLowerCase()
+  if (lowerScope === 'all' || lowerScope === 'vanilla') {
+    if (SANDBOX_ROOT_DIRS.has(lowerFirst)) {
+      return negated ? `!${clean}` : clean
+    }
+  } else if (lowerScope === 'mods' && lowerFirst === 'mods') {
+    return negated ? `!${clean}` : clean
+  }
+  return negated ? `!**/${clean}` : `**/${clean}`
+}
+
+function createVirtualFilter(
+  effectivePattern: string | undefined,
+  scopePrefixes: readonly string[] | null,
+  excludedFiles: ReadonlySet<string> | null,
+): VirtualFilter {
+  let glob: Glob | undefined
+  let negated = false
+  let hasSlash = false
+  if (effectivePattern) {
+    negated = effectivePattern.startsWith('!')
+    const raw = negated ? effectivePattern.slice(1) : effectivePattern
+    hasSlash = raw.includes('/')
+    glob = new Glob(raw)
+  }
+
+  return (virtualPath: string): boolean => {
+    const key = pathKey(virtualPath)
+    if (
+      scopePrefixes &&
+      !scopePrefixes.some(root => key === root || key.startsWith(`${root}/`))
+    ) {
+      return false
+    }
+    if (excludedFiles?.has(key)) return false
+    if (glob) {
+      const target = hasSlash ? virtualPath : posix.basename(virtualPath)
+      const matched = glob.match(target)
+      if (negated ? matched : !matched) return false
+    }
+    return true
+  }
 }
 
 export async function searchSourceImpl(
@@ -56,157 +100,360 @@ export async function searchSourceImpl(
   filePattern?: string,
   options: SearchSourceOptions = {},
 ) {
-  // Tolerate the observed misuse "Mods/<packageId>": strip the prefix once
-  // so both scope consumers (path resolution, loaded_only exclusions) see
-  // the bare packageId.
-  const scope = options.scope?.replace(/^mods\//i, '') ?? 'all'
+  const rawScope = options.scope?.trim() ?? 'all'
+  const scope = rawScope.replace(/^mods\//i, '') || 'all'
+  const lowerScope = scope.toLowerCase()
 
-  const manifest = options.loadedOnly
-    ? (options.manifest === undefined ? readManifest() : options.manifest)
-    : null
-  const resolved = manifest
-    ? loadedScope(sandbox.basePath, scope, manifest)
-    : resolveScopePaths(sandbox.basePath, scope)
-  if (resolved.guidance !== undefined) {
-    return { output: '', exceededOutputLimit: false, guidance: resolved.guidance }
+  const scopeMounts = sandbox.resolveScopeMounts(scope)
+  if (scopeMounts.length === 0) {
+    if (lowerScope === 'mods') {
+      return {
+        output: '',
+        exceededOutputLimit: false,
+        guidance: 'No mods imported yet. Run sync_profile or use scope "vanilla".',
+      }
+    }
+    if (lowerScope !== 'all' && lowerScope !== 'vanilla') {
+      const modRow = getModByPackageId(db, lowerScope)
+      if (modRow && !modRow.inProfile) {
+        return {
+          output: '',
+          exceededOutputLimit: false,
+          guidance: `Mod "${scope}" is not in the active profile.`,
+        }
+      }
+      return {
+        output: '',
+        exceededOutputLimit: false,
+        guidance:
+          `Unknown scope "${scope}". ` +
+          `Valid: 'all' (default), 'vanilla' (Defs + Patches + Source), 'mods', or a packageId ` +
+          `(e.g. 'mehni.pickupandhaul') — list them with list_mods.`,
+      }
+    }
   }
-  const exclusions = resolved.exclusions ?? []
-  const paths = (resolved.paths ?? []).filter(path => existsSync(sandbox.validateAndResolve(path)))
-  if (paths.length === 0) return { output: '', exceededOutputLimit: false }
 
-  const effectivePattern = normalizeFilePattern(sandbox.basePath, scope, filePattern)
+  const effectivePattern = normalizeFilePattern(scope, filePattern)
 
-  // A plain identifier can only hit inside a single token, so the FTS vocab
-  // yields a candidate-file superset that scanCandidates filters exactly.
-  // Real regex queries keep the full rg scan.
-  const candidates = /^[A-Za-z0-9_]+$/.test(query)
-    ? findFilesContainingFragment(db, query)
-    : null
-  if (candidates) {
-    return scanCandidates(sandbox, candidates, query, caseSensitive, effectivePattern, paths, exclusions)
+  // source_fts indexes ONLY the active loaded corpus (no Languages/, inactive
+  // version folders, or shadowedFiles). Use the FTS5 fast path when loadedOnly
+  // is true and the query is a plain identifier (unless explicitly filtering
+  // for Languages/).
+  const includeLanguages = /languages/i.test(filePattern ?? '')
+  if (
+    options.loadedOnly &&
+    /^[A-Za-z0-9_]+$/.test(query) &&
+    !includeLanguages
+  ) {
+    const candidates = findFilesContainingFragment(db, query)
+    if (candidates !== null) {
+      const scopePrefixes =
+        lowerScope === 'all' ? null : scopeMounts.map(m => pathKey(m.virtualPrefix))
+      const matchVirtual = createVirtualFilter(effectivePattern, scopePrefixes, null)
+      return scanCandidates(sandbox, candidates, query, caseSensitive, matchVirtual)
+    }
   }
-  return runRg(sandbox, query, caseSensitive, effectivePattern, paths, exclusions)
+
+  const { roots, excludedFiles } = options.loadedOnly
+    ? resolveLoadedRoots(db, sandbox, lowerScope, includeLanguages, options.manifest)
+    : {
+        roots: scopeMounts.map(m => ({ virtualPrefix: m.virtualPrefix, realDir: m.realDir })),
+        excludedFiles: null,
+      }
+
+  const narrowed = narrowRootsByPattern(sandbox, roots, effectivePattern)
+  const realPaths = deduplicateRealPaths(narrowed.map(r => r.realDir).filter(p => existsSync(p)))
+  if (realPaths.length === 0) {
+    return { output: '', exceededOutputLimit: false }
+  }
+
+  const scopePrefixes =
+    lowerScope === 'all' ? null : scopeMounts.map(m => pathKey(m.virtualPrefix))
+  const matchVirtual = createVirtualFilter(effectivePattern, scopePrefixes, excludedFiles)
+  return runRg(sandbox, query, caseSensitive, effectivePattern, realPaths, matchVirtual)
 }
 
-/** Full rg scan for regex queries. Same result shape as scanCandidates. */
+function resolveLoadedRoots(
+  db: Database,
+  sandbox: PathSandbox,
+  lowerScope: string,
+  includeLanguages: boolean,
+  manifestOverride?: ModsManifest | null,
+): { roots: VirtualRoot[]; excludedFiles: Set<string> | null } {
+  const manifest = manifestOverride === undefined ? readManifest() : manifestOverride
+  const roots: VirtualRoot[] = []
+  const seenVirtual = new Set<string>()
+  const excluded = new Set<string>()
+
+  const addVirtual = (virtualPath: string) => {
+    const key = pathKey(virtualPath)
+    if (seenVirtual.has(key)) return
+    seenVirtual.add(key)
+    try {
+      const realDir = sandbox.validateAndResolve(virtualPath)
+      roots.push({ virtualPrefix: virtualPath, realDir })
+    } catch {
+      // Unmounted or virtual container; ignore.
+    }
+  }
+
+  if (lowerScope === 'all' || lowerScope === 'vanilla') {
+    for (const mount of sandbox.resolveScopeMounts('vanilla')) {
+      const key = pathKey(mount.virtualPrefix)
+      if (!seenVirtual.has(key)) {
+        seenVirtual.add(key)
+        roots.push({ virtualPrefix: mount.virtualPrefix, realDir: mount.realDir })
+      }
+    }
+  }
+
+  if (lowerScope !== 'vanilla') {
+    const mods = manifest
+      ? manifest.mods
+          .filter(m => m.inProfile && m.assetPath)
+          .map(m => ({
+            packageId: m.packageId,
+            assetPath: m.assetPath,
+            activeFolders: m.activeFolders,
+            shadowedFiles: m.shadowedFiles,
+          }))
+      : listProfileMods(db)
+          .filter(m => m.assetPath)
+          .map(m => ({
+            packageId: m.packageId,
+            assetPath: m.assetPath,
+            activeFolders: m.activeFolders ? (JSON.parse(m.activeFolders) as string[]) : ['.'],
+            shadowedFiles: [] as string[],
+          }))
+
+    for (const mod of mods) {
+      if (
+        lowerScope !== 'all' &&
+        lowerScope !== 'mods' &&
+        mod.packageId !== lowerScope &&
+        mod.assetPath.toLowerCase() !== `mods/${lowerScope}`
+      ) {
+        continue
+      }
+      for (const item of ['About', 'LoadFolders.xml', 'Source', 'Source-decompiled']) {
+        addVirtual(posix.join(mod.assetPath, item))
+      }
+      const folderDirs = includeLanguages
+        ? ['Defs', 'Patches', 'Languages', 'Source']
+        : ['Defs', 'Patches', 'Source']
+      for (const folder of mod.activeFolders) {
+        for (const dir of folderDirs) {
+          addVirtual(posix.join(mod.assetPath, folder, dir))
+        }
+      }
+      for (const shadowed of mod.shadowedFiles) {
+        excluded.add(pathKey(`${mod.assetPath}/${shadowed}`))
+      }
+    }
+  }
+
+  return { roots, excludedFiles: excluded.size > 0 ? excluded : null }
+}
+
+function narrowRootsByPattern(
+  sandbox: PathSandbox,
+  roots: VirtualRoot[],
+  effectivePattern: string | undefined,
+): VirtualRoot[] {
+  if (!effectivePattern || effectivePattern.startsWith('!') || !effectivePattern.includes('/')) {
+    return roots
+  }
+
+  const segs = effectivePattern.split('/')
+  const litDirSegs: string[] = []
+  for (let i = 0; i < segs.length - 1; i++) {
+    const seg = segs[i]!
+    if (/[*?[\]{}]/.test(seg)) break
+    litDirSegs.push(seg)
+  }
+  if (litDirSegs.length === 0) return roots
+
+  const litDir = litDirSegs.join('/')
+  const lk = pathKey(litDir)
+  const narrowed: VirtualRoot[] = []
+
+  for (const root of roots) {
+    const rk = pathKey(root.virtualPrefix)
+    if (rk === lk || rk.startsWith(`${lk}/`)) {
+      narrowed.push(root)
+    } else if (lk.startsWith(`${rk}/`)) {
+      const rest = litDir.slice(root.virtualPrefix.length + 1)
+      const subReal = resolve(join(root.realDir, rest))
+      try {
+        if (pathKey(sandbox.validateAndResolve(litDir)) === pathKey(subReal)) {
+          narrowed.push({ virtualPrefix: litDir, realDir: subReal })
+        }
+      } catch {
+        // Unresolvable virtual subpath; skip.
+      }
+    }
+  }
+
+  return narrowed
+}
+
+function deduplicateRealPaths(paths: string[]): string[] {
+  const unique = new Map<string, string>()
+  for (const p of paths) {
+    const resolved = resolve(p)
+    const key = pathKey(resolved)
+    if (!unique.has(key)) unique.set(key, resolved)
+  }
+  const sorted = [...unique.values()].sort((a, b) => a.length - b.length)
+  const kept: string[] = []
+  const keptPrefixes: string[] = []
+  for (const candidate of sorted) {
+    const key = pathKey(candidate)
+    if (keptPrefixes.some(prefix => key.startsWith(prefix))) continue
+    kept.push(candidate)
+    keptPrefixes.push(key.endsWith(sep) ? key : key + sep)
+  }
+  return kept
+}
+
+function chunkPathsForCmd(realPaths: string[]): string[][] {
+  const batches: string[][] = []
+  let current: string[] = []
+  let chars = 0
+  for (const p of realPaths) {
+    const cost = p.length + 3
+    if (current.length > 0 && chars + cost > MAX_RG_CMD_CHARS) {
+      batches.push(current)
+      current = []
+      chars = 0
+    }
+    current.push(p)
+    chars += cost
+  }
+  if (current.length > 0) batches.push(current)
+  return batches
+}
+
+function rgBasenameGlobArgs(effectivePattern: string | undefined): string[] {
+  if (!effectivePattern) return []
+  if (!effectivePattern.includes('/')) return ['-g', effectivePattern]
+  if (effectivePattern.startsWith('!')) return []
+  const base = posix.basename(effectivePattern)
+  if (!base || base === '*' || base === '**') return []
+  return ['-g', base]
+}
+
+/** Full rg scan over real mount directories, rewriting headings to virtual paths. */
 async function runRg(
   sandbox: PathSandbox,
   query: string,
   caseSensitive: boolean,
-  filePattern: string | undefined,
-  paths: string[],
-  exclusions: string[],
+  effectivePattern: string | undefined,
+  realPaths: string[],
+  matchVirtual: VirtualFilter,
 ) {
-  const args = ['--line-number', '--heading', '--color', 'never']
+  const baseArgs = [
+    '--with-filename',
+    '--line-number',
+    '--heading',
+    '--color',
+    'never',
+    '--no-ignore',
+    '--iglob',
+    '!**/Source/**/bin/**',
+    '--iglob',
+    '!**/Source/**/obj/**',
+    '--iglob',
+    '!**/Textures/**',
+    '--iglob',
+    '!**/Sounds/**',
+    caseSensitive ? '-s' : '-i',
+    ...rgBasenameGlobArgs(effectivePattern),
+    '-e',
+    query,
+    '--',
+  ]
 
-  if (caseSensitive) {
-    args.push('-s')
-  } else {
-    args.push('-i')
-  }
+  let combinedOutput = ''
+  let usedBytes = 0
 
-  if (filePattern) {
-    args.push('-g', filePattern)
-  }
+  for (const batch of chunkPathsForCmd(realPaths)) {
+    const budget = MAX_OUTPUT_SIZE - usedBytes
+    if (budget <= 0) {
+      return { output: combinedOutput, exceededOutputLimit: true }
+    }
 
-  // search pattern + paths
-  args.push('-e', query)
-  args.push(...paths)
+    const rgProcess = spawn({
+      cmd: ['rg', ...baseArgs, ...batch],
+      stdout: 'pipe',
+      stderr: 'pipe',
+    })
 
-  const exclusionFlag = process.platform === 'win32' ? '--iglob' : '-g'
-  for (const glob of exclusions) {
-    args.push(exclusionFlag, glob)
-  }
+    const stdoutPromise = readRgFilteredStream(
+      rgProcess.stdout,
+      sandbox,
+      matchVirtual,
+      budget,
+      combinedOutput.length > 0,
+      () => rgProcess.kill(),
+    )
+    const stderrPromise = readStreamWithLimit(rgProcess.stderr, STDERR_CAPTURE_SIZE)
 
-  const rgProcess = spawn({
-    cmd: ['rg', ...args],
-    cwd: sandbox.basePath,
-    stdout: 'pipe',
-    stderr: 'pipe',
-  })
+    const [exitCode, stdout, stderr] = await Promise.all([
+      rgProcess.exited,
+      stdoutPromise,
+      stderrPromise,
+    ])
 
-  const stdoutPromise = readStreamWithLimit(
-    rgProcess.stdout,
-    MAX_OUTPUT_SIZE,
-    () => rgProcess.kill(),
-  )
-  const stderrPromise = readStreamWithLimit(
-    rgProcess.stderr,
-    STDERR_CAPTURE_SIZE,
-  )
+    if (stdout.text.length > 0) {
+      combinedOutput += stdout.text
+      usedBytes += stdout.bytes
+    }
 
-  const [exitCode, stdout, stderr] = await Promise.all([
-    rgProcess.exited,
-    stdoutPromise,
-    stderrPromise,
-  ])
+    if (stdout.exceeded) {
+      return { output: combinedOutput.trimEnd(), exceededOutputLimit: true }
+    }
 
-  const trimmedStdout = stdout.text.trimEnd()
-  if (stdout.exceeded) {
-    return {
-      output: trimmedStdout,
-      exceededOutputLimit: true,
+    if (exitCode !== 0 && exitCode !== 1) {
+      const stderrText = stderr.text.trim()
+      if (stderrText.length > 0) {
+        throw new Error(`rg failed with exit code ${exitCode}: ${stderrText}`)
+      }
+      throw new Error(`rg failed with exit code ${exitCode}`)
     }
   }
 
-  if (exitCode === 0) {
-    return { output: trimmedStdout, exceededOutputLimit: false }
-  }
-
-  // rg returns exit code 1 when no results found
-  if (exitCode === 1) {
-    return { output: '', exceededOutputLimit: false }
-  }
-
-  const stderrText = stderr.text.trim()
-  if (stderrText.length > 0) {
-    throw new Error(`rg failed with exit code ${exitCode}: ${stderrText}`)
-  }
-  throw new Error(`rg failed with exit code ${exitCode}`)
+  return { output: combinedOutput.trimEnd(), exceededOutputLimit: false }
 }
 
 /**
  * Line-scans the FTS candidate files, reproducing rg's `--line-number
  * --heading` output shape (heading line, then `N:text`, blank line between
- * files). Stops reading further files once the output passes
- * MAX_OUTPUT_SIZE — the same budget that kills a running rg.
+ * files). Stops reading further files once the output passes MAX_OUTPUT_SIZE.
  */
 async function scanCandidates(
   sandbox: PathSandbox,
   candidates: string[],
   query: string,
   caseSensitive: boolean,
-  filePattern: string | undefined,
-  paths: string[],
-  exclusions: string[],
+  matchVirtual: VirtualFilter,
 ) {
-  const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
-  const scopeRoots = paths.includes('.') ? null : paths.map(pathKey)
-  // a pattern without '/' matches against the basename only (rg -g semantics);
-  // an anchored one matches the whole sandbox-relative path
-  const basenameGlob =
-    filePattern !== undefined && !filePattern.includes('/')
-      ? new Glob(filePattern)
-      : undefined
-  const pathGlob =
-    filePattern !== undefined && filePattern.includes('/')
-      ? new Glob(filePattern)
-      : undefined
-  const exclusionGlobs = exclusions.map(glob => new Glob(pathKey(glob.slice(1))))
   const regex = new RegExp(query, caseSensitive ? '' : 'i')
 
   let output = ''
   let bytes = 0
   let truncated = false
 
-  for (const path of candidates) {
-    const candidate = pathKey(path)
-    if (scopeRoots && !scopeRoots.some(root => candidate === root || candidate.startsWith(`${root}/`))) continue
-    if (basenameGlob && !basenameGlob.match(basename(path))) continue
-    if (pathGlob && !pathGlob.match(path)) continue
-    if (exclusionGlobs.some(glob => glob.match(candidate))) continue
+  for (const virtualPath of candidates) {
+    if (!matchVirtual(virtualPath)) continue
 
-    const text = await Bun.file(join(sandbox.basePath, path)).text()
+    let text: string
+    try {
+      text = await Bun.file(sandbox.validateAndResolve(virtualPath)).text()
+    } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
+      throw error
+    }
     const hits: string[] = []
     let lineNo = 0
     for (const line of text.split(/\r?\n/)) {
@@ -215,11 +462,10 @@ async function scanCandidates(
     }
     if (hits.length === 0) continue
 
-    const block = `${path}\n${hits.join('\n')}`
+    const block = `${virtualPath}\n${hits.join('\n')}`
     const chunk = output.length === 0 ? block : `\n\n${block}`
     const chunkBytes = Buffer.byteLength(chunk)
     if (bytes + chunkBytes > MAX_OUTPUT_SIZE) {
-      // cut at the byte budget, exactly what readStreamWithLimit does to rg
       output += Buffer.from(chunk).subarray(0, MAX_OUTPUT_SIZE - bytes).toString()
       truncated = true
       break
@@ -229,80 +475,6 @@ async function scanCandidates(
   }
 
   return { output, exceededOutputLimit: truncated }
-}
-
-interface ScopeResolution {
-  paths?: string[]
-  exclusions?: string[]
-  guidance?: string
-}
-
-/**
- * Resolves rg path arguments for a scope. Paths are relative to the sandbox
- * root (dist/assets). Unknown packageIds or a missing Mods tree produce
- * guidance instead of a silent empty result.
- */
-function resolveScopePaths(sandboxRoot: string, scope: SearchScope): ScopeResolution {
-  if (scope === 'all') return { paths: ['.'] }
-  if (scope === 'vanilla') return { paths: ['Defs', 'Patches', 'Source'] }
-
-  const modsRoot = join(sandboxRoot, 'Mods')
-  if (scope === 'mods') {
-    return existsSync(modsRoot)
-      ? { paths: ['Mods'] }
-      : { guidance: 'No mods imported yet. Run bun run sync or use scope "vanilla".' }
-  }
-
-  const dir = `Mods/${escapePackageDirName(scope)}`
-  if (!existsSync(join(modsRoot, escapePackageDirName(scope)))) {
-    return {
-      guidance:
-        `Unknown scope "${scope}". ` +
-        `Valid: 'all' (default), 'vanilla' (Defs + Patches + Source), 'mods', or a packageId ` +
-        `(e.g. 'ancot.kiirorace') — list them with list_mods.`,
-    }
-  }
-  return { paths: [dir] }
-}
-
-function loadedScope(sandboxRoot: string, scope: SearchScope, manifest: ModsManifest): ScopeResolution {
-  if (scope !== 'all' && scope !== 'vanilla' && scope !== 'mods') {
-    const id = scope.toLowerCase()
-    const inProfileMod = manifest.mods.find(mod => mod.inProfile && mod.assetPath && mod.packageId === id)
-    if (!inProfileMod) {
-      const knownInactive =
-        manifest.mods.some(mod => !mod.inProfile && mod.packageId === id) ||
-        manifest.discoveredNotInProfile.some(mod => mod.packageId === id) ||
-        existsSync(join(sandboxRoot, 'Mods', escapePackageDirName(scope)))
-      if (knownInactive) {
-        return {
-          guidance: `Mod "${scope}" is not in the active profile; use loaded_only=false to search non-loaded files.`,
-        }
-      }
-    }
-  }
-  const base = resolveScopePaths(sandboxRoot, scope)
-  if (base.guidance !== undefined) return base
-
-  const roots = new Set<string>()
-  const exclusions: string[] = []
-  if (scope === 'all' || scope === 'vanilla') {
-    for (const dir of ['Defs', 'Patches', 'Source']) roots.add(dir)
-  }
-  for (const mod of manifest.mods) {
-    if (!mod.inProfile || !mod.assetPath) continue
-    if (scope !== 'all' && scope !== 'mods' && mod.packageId !== scope.toLowerCase()) continue
-    for (const dir of ['About', 'Source', 'Source-decompiled']) {
-      roots.add(posix.join(mod.assetPath, dir))
-    }
-    for (const folder of mod.activeFolders) {
-      for (const dir of ['Defs', 'Patches', 'Languages', 'Source', 'Assemblies']) {
-        roots.add(posix.join(mod.assetPath, folder, dir))
-      }
-    }
-    for (const file of mod.shadowedFiles) exclusions.push('!' + mod.assetPath + '/' + file)
-  }
-  return { paths: [...roots], exclusions }
 }
 
 export async function searchSource(
@@ -326,20 +498,7 @@ export async function searchSource(
     return textResponse(guidance, true)
   }
 
-  // rg prefixes heading lines with './' when the scope searches '.', and
-  // Windows rg may emit backslash separators. Normalize heading lines (the
-  // non-empty ones without a line-number prefix) so the rg and the FTS path
-  // emit the same posix, sandbox-relative shape.
-  const normalized = output
-    .split(/\r?\n/)
-    .map(line =>
-      line.length > 0 && !/^\d+:/.test(line)
-        ? line.replaceAll('\\', '/').replace(/^\.\//, '')
-        : line,
-    )
-    .join('\n')
-
-  if (normalized.length === 0 && !exceededOutputLimit) {
+  if (output.length === 0 && !exceededOutputLimit) {
     let message = `No matches for /${query}/ in scope '${options.scope ?? 'all'}'`
     if (filePattern) {
       message += `, file_pattern '${filePattern}'`
@@ -353,7 +512,7 @@ export async function searchSource(
   }
 
   if (exceededOutputLimit) {
-    let truncated = normalized
+    let truncated = output
     truncated += '\n\n[TRUNCATED] Output size exceeded 100KB.'
     truncated +=
       '\n(Tip: Refine your search query or add a more specific `file_pattern`.)'
@@ -361,7 +520,7 @@ export async function searchSource(
   }
 
   const maxLines = Math.min(options.limit ?? MAX_RESULT_LINES, MAX_RESULT_LINES)
-  const lines = normalized.split(/\r?\n/)
+  const lines = output.split(/\r?\n/)
   if (lines.length > maxLines) {
     const truncated = lines.slice(0, maxLines)
     truncated.push(
@@ -373,17 +532,97 @@ export async function searchSource(
     return textResponse(truncated.join('\n'))
   }
 
-  if (options.loadedOnly && !(options.manifest !== undefined ? options.manifest : readManifest())) {
-    return textResponse(
-      normalized +
-        '\n\n[Note] No mods manifest found. Run bun run sync to enable loaded_only filtering.',
-    )
-  }
-
-  return textResponse(normalized)
+  return textResponse(output)
 }
 
-// #region Helper
+// #region Stream Helpers
+async function readRgFilteredStream(
+  stream: ReadableStream<Uint8Array>,
+  sandbox: PathSandbox,
+  matchVirtual: VirtualFilter,
+  maxBytes: number,
+  hasPriorOutput: boolean,
+  onLimitReached: () => void,
+): Promise<{ text: string; bytes: number; exceeded: boolean }> {
+  const reader = stream.getReader()
+  const decoder = new TextDecoder()
+
+  let pending = ''
+  let atHeading = true
+  let keepFile = false
+  let pendingHeading: string | null = null
+  let text = ''
+  let bytes = 0
+  let hasEmittedBlock = hasPriorOutput
+
+  const processLine = (rawLine: string): boolean => {
+    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
+    if (line === '') {
+      atHeading = true
+      keepFile = false
+      pendingHeading = null
+      return false
+    }
+    if (atHeading) {
+      atHeading = false
+      const virtualPath = sandbox.toVirtualPath(line)
+      if (virtualPath !== null && matchVirtual(virtualPath)) {
+        keepFile = true
+        pendingHeading = virtualPath
+      } else {
+        keepFile = false
+        pendingHeading = null
+      }
+      return false
+    }
+    if (!keepFile) return false
+
+    let piece: string
+    if (pendingHeading !== null) {
+      piece = `${hasEmittedBlock ? '\n\n' : ''}${pendingHeading}\n${line}`
+      pendingHeading = null
+      hasEmittedBlock = true
+    } else {
+      piece = `\n${line}`
+    }
+
+    const pieceBytes = Buffer.byteLength(piece)
+    if (bytes + pieceBytes > maxBytes) {
+      text += Buffer.from(piece).subarray(0, maxBytes - bytes).toString()
+      bytes = maxBytes
+      return true
+    }
+    text += piece
+    bytes += pieceBytes
+    return false
+  }
+
+  while (true) {
+    const { done, value } = await reader.read()
+    if (done) break
+
+    const chunk = pending + decoder.decode(value, { stream: true })
+    const lines = chunk.split('\n')
+    pending = lines.pop()!
+
+    for (const line of lines) {
+      if (processLine(line)) {
+        onLimitReached()
+        await reader.cancel()
+        return { text, bytes, exceeded: true }
+      }
+    }
+  }
+
+  const tail = pending + decoder.decode()
+  if (tail.length > 0 && processLine(tail)) {
+    onLimitReached()
+    return { text, bytes, exceeded: true }
+  }
+
+  return { text, bytes, exceeded: false }
+}
+
 async function readStreamWithLimit(
   stream: ReadableStream<Uint8Array>,
   maxBytes: number,

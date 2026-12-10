@@ -1,9 +1,7 @@
 import { existsSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
 import { z } from 'zod'
 import { PathSandbox } from '../utils/path-sandbox'
 import { textResponse } from '../utils/mcp-response'
-import { compareStrings } from '../utils/compare'
 
 /** Registered as outputSchema for list_directory in server.ts. */
 export const listDirectoryOutputSchema = z.object({
@@ -19,20 +17,9 @@ export async function listDirectory(
   limit: number = 100,
 ) {
   try {
-    const fullPath = sandbox.validateAndResolve(path)
-    const files = (await readdir(fullPath, { withFileTypes: true }))
-      .filter(f => !f.name.startsWith('.'))
-      .sort((a, b) =>
-        a.isDirectory() !== b.isDirectory()
-          ? (a.isDirectory() ? -1 : 1)
-          : compareStrings(a.name, b.name),
-      )
-
+    const files = await sandbox.listVirtualDir(path)
     const total = files.length
-    const entries = files.slice(0, limit).map(entry => ({
-      name: entry.name,
-      type: (entry.isDirectory() ? 'directory' : 'file') as 'directory' | 'file',
-    }))
+    const entries = files.slice(0, limit)
 
     let finalOutput = entries
       .map(e => (e.type === 'directory' ? `${e.name}/` : e.name))
@@ -50,9 +37,9 @@ export async function listDirectory(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
-      if (!existsSync(sandbox.basePath)) {
+      if (sandbox.mounts.length === 0 || !sandbox.mounts.some(m => existsSync(m.realDir))) {
         throw new Error(
-          'Subcore assets not found (dist/assets is missing). Call the "sync_profile" tool or run "bun run sync" first.',
+          'Subcore source mounts not found. Call the "sync_profile" tool or run "bun run sync" first.',
         )
       }
       throw new Error(`Directory not found: ${path || '/'}`)

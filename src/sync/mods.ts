@@ -1,8 +1,9 @@
 import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { basename, join } from 'node:path'
-import { decompileMod, syncModTree } from './mod-assets'
+import { decompileMod } from './mod-assets'
 import type { ManifestMod, ModsManifest, ResolvedLoadOrder } from '../types'
+import { HARMONY_LIBRARIES } from '../utils/decompile'
 import { computeEffectiveAssemblies, computeEffectiveFiles, selectLoadFolders } from '../utils/load-folders'
 import { escapePackageDirName } from '../utils/mod-discovery'
 import { digest } from './fingerprints'
@@ -11,13 +12,14 @@ interface DecompileJob {
   next: ManifestMod
   baseWarnings: string[]
   assemblies: string[]
-  dest: string
+  sourceRoot: string
+  outDir: string
 }
 
 export async function prepareMods(
   resolved: ResolvedLoadOrder, fingerprints: Map<string, string>,
   previous: ModsManifest | null, gameRoot: string, gameVersion: string, ilspy: string | null,
-  assets: string,
+  decompiledDir: string,
 ) {
   const active = new Set(resolved.ordered.map(m => m.packageId))
   const before = new Map(previous?.mods.map(m => [m.packageId, m]))
@@ -44,30 +46,34 @@ export async function prepareMods(
     const old = before.get(mod.packageId)
     const sameFolders = old && JSON.stringify(old.activeFolders) === JSON.stringify(next.activeFolders)
     if (old && !sameFolders) foldersChanged = true
-    const dest = join(assets, next.assetPath)
-    if (sameFolders && old.fingerprint === next.fingerprint && existsSync(dest)) {
+    const decompiledOut = join(decompiledDir, next.assetPath)
+    const hadDecompilableDlls = Boolean(
+      ilspy &&
+      old?.assemblyHashes &&
+      Object.keys(old.assemblyHashes).some(dll => !HARMONY_LIBRARIES.has(basename(dll).toLowerCase())),
+    )
+    if (sameFolders && old.fingerprint === next.fingerprint && (!hadDecompilableDlls || existsSync(decompiledOut))) {
       next.effectiveFiles = old.effectiveFiles
       next.shadowedFiles = old.shadowedFiles
       next.assemblyHashes = old.assemblyHashes
       next.decompileWarnings = old.decompileWarnings
       next.warnings = [...mod.warnings, ...(next.decompileWarnings ?? [])]
     } else {
-      syncModTree(mod, dest)
-      const files = computeEffectiveFiles(dest, next.activeFolders)
+      const files = computeEffectiveFiles(mod.rootPath, next.activeFolders)
       next.effectiveFiles = files.effective
       next.shadowedFiles = files.shadowed
-      const assemblies = computeEffectiveAssemblies(dest, next.activeFolders)
+      const assemblies = computeEffectiveAssemblies(mod.rootPath, next.activeFolders)
       next.assemblyHashes = {}
       for (const dll of assemblies) {
-        const hash = digest(readFileSync(join(dest, dll)))
+        const hash = digest(readFileSync(join(mod.rootPath, dll)))
         next.assemblyHashes[dll] = hash
         const output = basename(dll).replace(/\.dll$/i, '.decompiled.cs')
         const unique = assemblies.filter(p => basename(p).toLowerCase() === basename(dll).toLowerCase()).length === 1
         if (!unique || old?.assemblyHashes?.[dll] !== hash) {
-          rmSync(join(dest, 'Source-decompiled', output), { force: true })
+          rmSync(join(decompiledOut, output), { force: true })
         }
       }
-      jobs.push({ next, baseWarnings: mod.warnings, assemblies, dest })
+      jobs.push({ next, baseWarnings: mod.warnings, assemblies, sourceRoot: mod.rootPath, outDir: decompiledOut })
       changed.push(mod.packageId)
     }
     return next
@@ -87,7 +93,8 @@ export async function prepareMods(
         const warnings = await decompileMod(
           ilspy,
           job.assemblies,
-          job.dest,
+          job.sourceRoot,
+          job.outDir,
           gameRoot,
           job.assemblies.length > 0 ? () => `[${++completedDllMods}/${withDlls}]` : undefined,
         )

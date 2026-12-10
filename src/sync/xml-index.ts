@@ -15,9 +15,9 @@ interface PatchedNode extends DefEntry {
 }
 
 export async function indexXml(
-  db: Database, manifest: ModsManifest, assets: string, conditions: XmlConditions,
+  db: Database, manifest: ModsManifest, conditions: XmlConditions,
 ): Promise<void> {
-  const files = collectXmlFiles(db, manifest, assets)
+  const files = collectXmlFiles(db, manifest)
   const active = new Set(manifest.mods.map(mod => packageIdNoSuffix(mod.packageId)))
   const evaluator = new PatchEvaluator({
     activeModNames: new Set(manifest.mods.map(mod => mod.name)),

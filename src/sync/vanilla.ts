@@ -1,32 +1,12 @@
 import { Glob, spawn } from 'bun'
-import { copyFileSync, existsSync, mkdirSync, readdirSync, rmSync } from 'node:fs'
-import { dirname, join, relative } from 'node:path'
+import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { join } from 'node:path'
 import { stripIlComments } from '../utils/decompile'
-import { listXmlFiles } from '../utils/load-folders'
 
 export const VANILLA_ASSEMBLIES = ['Assembly-CSharp', 'UnityStubs', 'RimWorldWaylith.PrepatcherCompat']
 
-export function importVanillaXml(gameRoot: string, assets: string): void {
-  const data = join(gameRoot, 'Data')
-  const categories = existsSync(data) ? readdirSync(data, { withFileTypes: true }) : []
-  for (const kind of ['Defs', 'Patches']) {
-    const out = join(assets, kind)
-    rmSync(out, { recursive: true, force: true })
-    mkdirSync(out, { recursive: true })
-    for (const category of categories) {
-      const input = join(data, category.name, kind)
-      if (!category.isDirectory() || !existsSync(input)) continue
-      for (const xml of listXmlFiles(input)) {
-        const dest = join(out, category.name, relative(input, xml))
-        mkdirSync(dirname(dest), { recursive: true })
-        copyFileSync(xml, dest)
-      }
-    }
-  }
-}
-
-export async function importVanillaSource(gameRoot: string, assets: string, ilspyCmd: string | null): Promise<void> {
-  const source = join(assets, 'Source')
+export async function importVanillaSource(gameRoot: string, decompiledDir: string, ilspyCmd: string | null): Promise<void> {
+  const source = join(decompiledDir, 'Source')
   rmSync(source, { recursive: true, force: true })
   mkdirSync(source, { recursive: true })
   const targets = VANILLA_ASSEMBLIES.filter(name => existsSync(join(gameRoot, name + '.dll')))

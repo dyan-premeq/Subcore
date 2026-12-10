@@ -3,7 +3,7 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync
 import { join, resolve } from 'node:path'
 import { ensureSchema, resetSchema, SCHEMA_VERSION } from '../db/schema'
 import { getMeta, setMeta } from '../repositories/meta-repo'
-import { importVanillaSource, importVanillaXml } from './vanilla'
+import { importVanillaSource } from './vanilla'
 import type { ModsManifest } from '../types'
 import { findIlspycmd } from '../utils/decompile'
 import { distPath, gameRootFromEnv, workshopRootFromEnv } from '../utils/env'
@@ -66,6 +66,7 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     if (version !== SCHEMA_VERSION) {
       resetSchema(db)
       ensureSchema(db)
+      rmSync(join(dist, 'assets'), { recursive: true, force: true })
     }
     db.run('PRAGMA defer_foreign_keys=ON')
 
@@ -159,22 +160,21 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     for (const issue of resolved.issues) {
       if (issue.kind === 'not-found') console.warn('[sync] ' + issue.detail)
     }
-    const assets = join(dist, 'assets')
+    const decompiled = join(dist, 'decompiled')
     const { mods, changed, foldersChanged } = await prepareMods(resolved, fingerprints, full ? null : prior,
-      gameRoot, gameVersion, ilspy, assets)
+      gameRoot, gameVersion, ilspy, decompiled)
     const active = new Set(mods.map(m => m.packageId))
     const manifest: ModsManifest = {
       gameRoot, gameVersion, profile, generatedAt: new Date().toISOString(), mods,
       discoveredNotInProfile: discovered.filter(m => !active.has(m.packageId)),
     }
     const vanillaXml = full || state!.vanilla.xml !== vanilla.xml
-    const vanillaSource = full || state!.vanilla.source !== vanilla.source
-    if (vanillaXml) importVanillaXml(gameRoot, assets)
-    if (vanillaSource) await importVanillaSource(gameRoot, assets, ilspy)
+    const vanillaSource = full || state!.vanilla.source !== vanilla.source || !existsSync(join(decompiled, 'Source'))
+    if (vanillaSource) await importVanillaSource(gameRoot, decompiled, ilspy)
 
     const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
-    const modDirs = new Set(mods.map(m => pathKey(m.assetPath)))
-    const modsDir = join(assets, 'Mods')
+    const modDirs = new Set(mods.filter(m => m.assetPath).map(m => pathKey(m.assetPath)))
+    const modsDir = join(decompiled, 'Mods')
     if (existsSync(modsDir)) {
       for (const name of readdirSync(modsDir)) {
         if (!modDirs.has(pathKey('Mods/' + name))) rmSync(join(modsDir, name), { recursive: true, force: true })
@@ -182,7 +182,7 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     }
     const { removedMods, xmlRebuilt, predicates } = await refreshIndexes(db, manifest, prior, {
       full, changed, foldersChanged, vanillaSource, vanillaXml, predicates: state?.predicates,
-    }, assets)
+    }, decompiled)
 
     const json = JSON.stringify(manifest, null, 2)
     writeFileSync(manifestPath, json)

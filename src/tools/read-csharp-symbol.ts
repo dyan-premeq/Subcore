@@ -1,7 +1,7 @@
 import type { Database } from 'bun:sqlite'
 import { file } from 'bun'
-import { join } from 'node:path'
 import { textResponse } from '../utils/mcp-response'
+import { PathSandbox } from '../utils/path-sandbox'
 import { findCsharpTypes, type CsharpSearchRow } from '../repositories/csharp-repo'
 
 interface CodeBlock {
@@ -21,14 +21,14 @@ interface CSharpSymbolResult {
 const MAX_LINES_THRESHOLD = 400
 
 export async function readCsharpSymbolImpl(
-  sourcePath: string,
+  sandbox: PathSandbox,
   rows: CsharpSearchRow[],
   memberName?: string,
 ): Promise<CSharpSymbolResult[]> {
   const results: CSharpSymbolResult[] = []
 
   for (const row of rows) {
-    const fullPath = join(sourcePath, row.filePath)
+    const fullPath = sandbox.validateAndResolve(row.filePath)
     const content = await file(fullPath).text()
     const allLines = content.split(/\r?\n/)
     const typeBlock = extractScopedBlock(allLines, row.startLine)
@@ -57,7 +57,7 @@ export async function readCsharpSymbolImpl(
 
 export async function readCsharpSymbol(
   db: Database,
-  sourcePath: string,
+  sandbox: PathSandbox,
   symbol: string,
   memberName?: string,
   filePath?: string,
@@ -115,7 +115,7 @@ export async function readCsharpSymbol(
     )
   }
 
-  const results = await readCsharpSymbolImpl(sourcePath, rows, memberName)
+  const results = await readCsharpSymbolImpl(sandbox, rows, memberName)
 
   if (results.length === 0) {
     // the type exists but the requested member does not
@@ -157,7 +157,7 @@ export async function readCsharpSymbol(
 function normalizeFilePath(filePath: string): string {
   return filePath
     .replaceAll('\\', '/')
-    .replace(/^\.\//, '')
+    .replace(/^\.?\/+/, '')
     .replace(/^dist\/assets\//, '')
 }
 

@@ -1,5 +1,4 @@
 import type { Database } from 'bun:sqlite'
-import { join } from 'node:path'
 import { getModByPackageId, insertFromManifest, listProfileMods } from '../repositories/mods-repo'
 import type { ModsManifest } from '../types'
 import { conditionResults, XmlConditions, type XmlPredicates } from '../utils/xml-conditions'
@@ -8,6 +7,13 @@ import { hashValues } from './fingerprints'
 function xmlOwners(manifest: ModsManifest) {
   return manifest.mods.filter(m => m.dataCategory || m.effectiveFiles.length)
     .map(m => [m.packageId, m.dataCategory, m.fingerprint])
+}
+
+function activeDataCategories(manifest: ModsManifest | null): string {
+  return manifest?.mods
+    .filter(m => m.dataCategory)
+    .map(m => `${m.dataCategory}:${m.rootPath}`)
+    .join('\0') ?? ''
 }
 
 interface IndexUpdate {
@@ -21,7 +27,7 @@ interface IndexUpdate {
 
 export async function refreshIndexes(
   db: Database, manifest: ModsManifest, prior: ModsManifest | null, update: IndexUpdate,
-  assets: string,
+  decompiledDir: string,
 ) {
   const { full, vanillaSource, vanillaXml, foldersChanged, changed } = update
   const before = listProfileMods(db)
@@ -30,20 +36,36 @@ export async function refreshIndexes(
   insertFromManifest(db, manifest)
   const removed = before.filter(row => row.assetPath && !active.has(row.packageId))
   const changedPackages = new Set(changed)
-  const localDirs = mods.filter(m => changedPackages.has(m.packageId)).map(m => m.assetPath)
-  const directory = (prefix: string) => ({ prefix, dir: join(assets, prefix) })
-  const codeDirs = (vanillaSource ? ['Source', ...localDirs] : localDirs).map(directory)
-  const ids: (number | null)[] = [...removed.map(m => m.modId), ...changed.map(id => getModByPackageId(db, id)!.modId)]
+  const changedMods = mods.filter(m => m.assetPath && changedPackages.has(m.packageId))
+
+  const ids: (number | null)[] = [
+    ...removed.map(m => m.modId),
+    ...changedMods.map(m => getModByPackageId(db, m.packageId)!.modId),
+  ]
   if (vanillaSource) ids.push(null)
-  if (codeDirs.length || removed.length) {
+  if (full || vanillaSource || changedMods.length || removed.length) {
     const { indexCsharp } = await import('./csharp-index')
-    await indexCsharp(db, codeDirs, ids, full)
+    await indexCsharp(db, {
+      decompiledDir,
+      vanillaSource,
+      mods: changedMods,
+      changedIds: ids,
+      clearAll: full,
+    })
   }
-  const sourceDirs = vanillaXml ? [...codeDirs, directory('Defs'), directory('Patches')] : codeDirs
-  if (sourceDirs.length || removed.length) {
+
+  const vanillaXmlChanged = full || vanillaXml || activeDataCategories(prior) !== activeDataCategories(manifest)
+  if (full || vanillaSource || vanillaXmlChanged || changedMods.length || removed.length) {
     console.error('[sync] Indexing full-text source files...')
     const { indexSourceFiles } = await import('./source-index')
-    const ftsCount = await indexSourceFiles(db, sourceDirs, removed.map(m => m.assetPath), full)
+    const ftsCount = await indexSourceFiles(db, {
+      decompiledDir,
+      vanillaSource,
+      vanillaXmlMods: vanillaXmlChanged ? mods.filter(m => Boolean(m.dataCategory)) : null,
+      changedMods,
+      removedPrefixes: removed.map(m => m.assetPath),
+      clearAll: full,
+    })
     console.error(`[sync] Indexed ${ftsCount} source files into FTS5.`)
   }
 
@@ -55,7 +77,7 @@ export async function refreshIndexes(
     console.error('[sync] Evaluating XML Defs, PatchOperations & inheritance...')
     const { indexXml } = await import('./xml-index')
     const trace = new XmlConditions()
-    await indexXml(db, manifest, assets, trace)
+    await indexXml(db, manifest, trace)
     predicates = trace.snapshot()
   } else if (before.some(row => manifest.mods[row.loadOrder]?.packageId !== row.packageId)) {
     // XML owners retain relative order, but a code-only insertion can shift their published order numbers.
