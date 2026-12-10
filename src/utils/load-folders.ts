@@ -181,10 +181,9 @@ export function computeEffectiveAssemblies(
   return Array.from(seen.values())
 }
 
-export function listXmlFiles(dir: string, observe?: (path: string) => void): string[] {
+export function listXmlFiles(dir: string): string[] {
   const out: string[] = []
   const walk = (current: string) => {
-    observe?.(current)
     for (const entry of readdirSync(current, { withFileTypes: true })) {
       const full = join(current, entry.name)
       if (entry.isDirectory()) {

@@ -11,10 +11,19 @@ import { resolveProfileOrder } from '../utils/load-order'
 import { discoverGameRoot, discoverMods, inferWorkshopRoot, parseVersionTxt } from '../utils/mod-discovery'
 import { checkProfileGameVersion, resolveSyncProfile } from '../utils/profile'
 import type { XmlPredicates } from '../utils/xml-conditions'
-import { digest, fingerprintMod, fingerprintVanilla, hashValues } from './fingerprints'
+import {
+  digest,
+  fingerprintMod,
+  fingerprintVanillaSource,
+  fingerprintVanillaXml,
+  hashValues,
+  statFingerprintMod,
+  statVanilla,
+  type ModFingerprint,
+  type VanillaFingerprints,
+} from './fingerprints'
 import { refreshIndexes } from './indexes'
 import { prepareMods } from './mods'
-import type { JournalSnapshot, openJournal } from './ntfs-journal'
 
 export interface SyncOptions {
   gameRoot?: string
@@ -43,7 +52,7 @@ interface SyncState {
   snapshot: string
   manifestHash: string
   ilspy: string | null
-  vanilla: { xml: string; source: string }
+  vanilla: VanillaFingerprints
   predicates: XmlPredicates
 }
 
@@ -52,7 +61,6 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
   const dist = resolve(options.distRoot ?? distPath)
   mkdirSync(dist, { recursive: true })
   const db = new Database(join(dist, 'index.db'))
-  let journal: ReturnType<typeof openJournal>
   try {
     db.run('PRAGMA busy_timeout=5000')
     if (db.query<{ journal_mode: string }, []>('PRAGMA journal_mode').get()?.journal_mode !== 'wal') {
@@ -108,53 +116,69 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
       return result
     }
 
-    if (process.platform === 'win32') {
-      const roots = [gameRoot, join(gameRoot, 'Data'), localModsRoot]
-      if (workshopRoot) roots.push(join(workshopRoot, 'content', '294100'))
-      try {
-        journal = (await import('./ntfs-journal')).openJournal(roots)
-      } catch {
-        // The portable content scan is authoritative when native access is unavailable.
-      }
+    const discovered = discoverMods({ gameRoot, gameVersion, localModsRoot, workshopRoot })
+    const resolved = resolveProfileOrder(discovered, profile, { gameVersion })
+
+    const { xmlStat, sourceStat } = statVanilla(gameRoot, discovered)
+    let vanillaXmlHash: string
+    let vanillaSourceHash: string
+    let vanillaStatsRefreshed = false
+    if (!full && state?.vanilla.xml && state.vanilla.xmlStat === xmlStat) {
+      vanillaXmlHash = state.vanilla.xml
+    } else {
+      vanillaXmlHash = fingerprintVanillaXml(gameRoot, discovered)
+      vanillaStatsRefreshed = true
     }
-    const cached: JournalSnapshot | null = !full && journal
-      ? JSON.parse(getMeta(db, 'sync_ntfs') ?? 'null') : null
-    if (cached) cached.cursor = getMeta(db, 'sync_usn') ?? cached.cursor
-    const dirty = cached && journal ? journal.changes(cached) : undefined
-    if (cached && journal && dirty?.size === 0 && state?.config === config) {
-      if (cached.cursor !== journal.cursor) setMeta(db, 'sync_usn', journal.cursor)
-      return finish()
+    if (!full && state?.vanilla.source && state.vanilla.sourceStat === sourceStat) {
+      vanillaSourceHash = state.vanilla.source
+    } else {
+      vanillaSourceHash = fingerprintVanillaSource(gameRoot)
+      vanillaStatsRefreshed = true
+    }
+    const vanilla: VanillaFingerprints = {
+      xml: vanillaXmlHash,
+      xmlStat,
+      source: vanillaSourceHash,
+      sourceStat,
     }
 
-    const inputs = new Map<string, Set<string>>()
-    const reuse: Record<string, string[]> = {}
-    const observe = (scope: string) => {
-      const paths = new Set<string>()
-      inputs.set(scope, paths)
-      return (path: string) => { if (journal) paths.add(path) }
-    }
-    const reusable = (scope: string) => {
-      if (!dirty || dirty.has(scope) || !cached!.watched[scope]) return false
-      reuse[scope] = cached!.watched[scope]
-      return true
-    }
-    const discovered = discoverMods({ gameRoot, gameVersion, localModsRoot, workshopRoot, observe: observe('discovery') })
-    const resolved = resolveProfileOrder(discovered, profile, { gameVersion })
-    const vanilla = reusable('vanilla') ? state!.vanilla : fingerprintVanilla(gameRoot, discovered, observe('vanilla'))
     const known = new Map(prior?.mods.map(m => [m.packageId, m]))
-    const fingerprints = new Map<string, string>()
+    const fingerprints = new Map<string, ModFingerprint>()
+    let modStatsRefreshed = false
     for (const mod of resolved.ordered) {
       if (mod.dataCategory) continue
-      const scope = 'mod:' + mod.packageId
+      const statFingerprint = statFingerprintMod(mod)
       const old = known.get(mod.packageId)
-      const fingerprint = old?.fingerprint && old.rootPath === mod.rootPath && reusable(scope)
-        ? old.fingerprint : fingerprintMod(mod, observe(scope))
-      fingerprints.set(mod.packageId, fingerprint)
+      if (!full && old?.fingerprint && old.statFingerprint === statFingerprint && old.rootPath === mod.rootPath) {
+        fingerprints.set(mod.packageId, { fingerprint: old.fingerprint, statFingerprint })
+      } else {
+        modStatsRefreshed = true
+        fingerprints.set(mod.packageId, { fingerprint: fingerprintMod(mod), statFingerprint })
+      }
     }
-    const snapshot = hashValues([config, discovered, vanilla, [...fingerprints]])
-    setMeta(db, 'sync_ntfs', JSON.stringify(journal?.capture(inputs, reuse) ?? null))
-    if (journal) setMeta(db, 'sync_usn', journal.cursor)
-    if (!full && state!.snapshot === snapshot) return finish()
+
+    const snapshot = hashValues([
+      config,
+      discovered,
+      { xml: vanilla.xml, source: vanilla.source },
+      Array.from(fingerprints, ([id, fp]) => [id, fp.fingerprint]),
+    ])
+    if (!full && state && prior && state.snapshot === snapshot) {
+      let manifestHash = state.manifestHash
+      if (modStatsRefreshed) {
+        for (const mod of prior.mods) {
+          const fp = fingerprints.get(mod.packageId)
+          if (fp) mod.statFingerprint = fp.statFingerprint
+        }
+        const json = JSON.stringify(prior, null, 2)
+        writeFileSync(manifestPath, json)
+        manifestHash = digest(json)
+      }
+      if (modStatsRefreshed || vanillaStatsRefreshed) {
+        setMeta(db, 'sync_state', JSON.stringify({ ...state, manifestHash, vanilla }))
+      }
+      return finish()
+    }
 
     console.error(`[sync] RimWorld ${gameVersion} — syncing ${resolved.ordered.length} active packages (${full ? 'full' : 'incremental'})...`)
     for (const issue of resolved.issues) {
@@ -168,8 +192,8 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
       gameRoot, gameVersion, profile, generatedAt: new Date().toISOString(), mods,
       discoveredNotInProfile: discovered.filter(m => !active.has(m.packageId)),
     }
-    const vanillaXml = full || state!.vanilla.xml !== vanilla.xml
-    const vanillaSource = full || state!.vanilla.source !== vanilla.source || !existsSync(join(decompiled, 'Source'))
+    const vanillaXml = full || !state || state.vanilla.xml !== vanilla.xml
+    const vanillaSource = full || !state || state.vanilla.source !== vanilla.source || !existsSync(join(decompiled, 'Source'))
     if (vanillaSource) await importVanillaSource(gameRoot, decompiled, ilspy)
 
     const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
@@ -196,7 +220,6 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     if (db.inTransaction) db.run('ROLLBACK')
     throw error
   } finally {
-    journal?.close()
     db.close(true)
   }
 }

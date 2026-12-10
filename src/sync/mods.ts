@@ -6,7 +6,7 @@ import type { ManifestMod, ModsManifest, ResolvedLoadOrder } from '../types'
 import { HARMONY_LIBRARIES } from '../utils/decompile'
 import { computeEffectiveAssemblies, computeEffectiveFiles, selectLoadFolders } from '../utils/load-folders'
 import { escapePackageDirName } from '../utils/mod-discovery'
-import { digest } from './fingerprints'
+import { digest, type ModFingerprint } from './fingerprints'
 
 interface DecompileJob {
   next: ManifestMod
@@ -17,7 +17,7 @@ interface DecompileJob {
 }
 
 export async function prepareMods(
-  resolved: ResolvedLoadOrder, fingerprints: Map<string, string>,
+  resolved: ResolvedLoadOrder, fingerprints: Map<string, ModFingerprint>,
   previous: ModsManifest | null, gameRoot: string, gameVersion: string, ilspy: string | null,
   decompiledDir: string,
 ) {
@@ -33,15 +33,16 @@ export async function prepareMods(
       assetPath: '', activeFolders: [], effectiveFiles: [], shadowedFiles: [],
       issues: resolved.issues.filter(i => i.packageId === mod.packageId),
     }
-    const content = fingerprints.get(mod.packageId)
-    if (!content) return next
+    const fp = fingerprints.get(mod.packageId)
+    if (!fp) return next
     const dirName = escapePackageDirName(mod.packageId)
     if (!dirName || dirName === '.' || dirName === '..' || paths.has(dirName)) {
       throw new Error('Ambiguous asset directory for ' + mod.packageId)
     }
     paths.add(dirName)
     next.assetPath = 'Mods/' + dirName
-    next.fingerprint = content
+    next.fingerprint = fp.fingerprint
+    next.statFingerprint = fp.statFingerprint
     next.activeFolders = selectLoadFolders(mod, gameVersion, active)
     const old = before.get(mod.packageId)
     const sameFolders = old && JSON.stringify(old.activeFolders) === JSON.stringify(next.activeFolders)

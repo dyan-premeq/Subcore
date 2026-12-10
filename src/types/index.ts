@@ -112,6 +112,7 @@ export interface ManifestMod extends ModInfo {
   issues: LoadOrderIssue[]
   /** Present on assets produced by sync. */
   fingerprint?: string
+  statFingerprint?: string
   assemblyHashes?: Record<string, string>
   decompileWarnings?: string[]
 }
