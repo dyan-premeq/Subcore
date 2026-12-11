@@ -1,7 +1,7 @@
 import { existsSync } from 'node:fs'
 import type { Database } from 'bun:sqlite'
 import { join, relative, sep } from 'node:path'
-import type { ModsManifest } from '../types'
+import type { SyncMod } from '../types'
 import { getModByPackageId } from '../repositories/mods-repo'
 import { listXmlFiles } from './load-folders'
 
@@ -18,9 +18,9 @@ export interface AssetFileRef {
   loadOrder: number
 }
 
-export function collectXmlFiles(db: Database, manifest: ModsManifest) {
+export function collectXmlFiles(db: Database, mods: SyncMod[]) {
   const files: Record<'Defs' | 'Patches', AssetFileRef[]> = { Defs: [], Patches: [] }
-  for (const mod of manifest.mods) {
+  for (const mod of mods) {
     const { modId, loadOrder } = getModByPackageId(db, mod.packageId)!
     if (mod.dataCategory) {
       if (!mod.rootPath) continue
@@ -33,7 +33,7 @@ export function collectXmlFiles(db: Database, manifest: ModsManifest) {
         }
       }
     } else {
-      for (const rel of mod.effectiveFiles) {
+      for (const rel of mod.sync!.effectiveFiles) {
         const kind = /(?:^|\/)(Defs|Patches)\//.exec(rel)?.[1]
         if (kind !== 'Defs' && kind !== 'Patches') continue
         files[kind].push({

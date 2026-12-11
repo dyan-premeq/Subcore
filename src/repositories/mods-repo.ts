@@ -1,5 +1,5 @@
 import type { Database } from 'bun:sqlite'
-import type { ModSource, ModsManifest, ModsRow, SqlNamedParams } from '../types'
+import type { ModSource, ModInfo, ModsRow, SqlNamedParams, SyncMod } from '../types'
 
 export interface ModInsertRow {
   packageId: string
@@ -10,6 +10,7 @@ export interface ModInsertRow {
   loadOrder: number
   inProfile: boolean
   activeFolders: string[] | null
+  shadowedFiles: string[]
   warnings: string[]
   dataCategory: string | null
 }
@@ -18,18 +19,19 @@ export function replaceMods(db: Database, rows: ModInsertRow[]): void {
   const insert = db.prepare(`
     INSERT INTO mods (
       packageId, name, source, rootPath, assetPath, loadOrder, inProfile,
-      activeFolders, warnings, dataCategory
+      activeFolders, shadowedFiles, warnings, dataCategory
     ) VALUES (
       $packageId, $name, $source, $rootPath, $assetPath, $loadOrder, $inProfile,
-      $activeFolders, $warnings, $dataCategory
+      $activeFolders, $shadowedFiles, $warnings, $dataCategory
     )
     ON CONFLICT(packageId) DO UPDATE SET
       name=excluded.name, source=excluded.source, rootPath=excluded.rootPath,
       assetPath=excluded.assetPath, loadOrder=excluded.loadOrder, inProfile=excluded.inProfile,
-      activeFolders=excluded.activeFolders, warnings=excluded.warnings, dataCategory=excluded.dataCategory
-    WHERE (name,source,rootPath,assetPath,loadOrder,inProfile,activeFolders,warnings,dataCategory)
+      activeFolders=excluded.activeFolders, shadowedFiles=excluded.shadowedFiles,
+      warnings=excluded.warnings, dataCategory=excluded.dataCategory
+    WHERE (name,source,rootPath,assetPath,loadOrder,inProfile,activeFolders,shadowedFiles,warnings,dataCategory)
       IS NOT (excluded.name,excluded.source,excluded.rootPath,excluded.assetPath,excluded.loadOrder,excluded.inProfile,
-              excluded.activeFolders,excluded.warnings,excluded.dataCategory)
+              excluded.activeFolders,excluded.shadowedFiles,excluded.warnings,excluded.dataCategory)
   `)
 
   db.transaction((all: ModInsertRow[]) => {
@@ -43,6 +45,7 @@ export function replaceMods(db: Database, rows: ModInsertRow[]): void {
         $loadOrder: row.loadOrder,
         $inProfile: row.inProfile ? 1 : 0,
         $activeFolders: row.activeFolders ? JSON.stringify(row.activeFolders) : null,
+        $shadowedFiles: row.shadowedFiles.length ? JSON.stringify(row.shadowedFiles) : null,
         $warnings: JSON.stringify(row.warnings),
         $dataCategory: row.dataCategory,
       })
@@ -67,8 +70,9 @@ export function getModByPackageId(db: Database, packageId: string): ModsRow | nu
   )
 }
 
-export function insertFromManifest(db: Database, manifest: ModsManifest): void {
-  const rows: ModInsertRow[] = manifest.mods.map(mod => {
+export function publishMods(db: Database, mods: SyncMod[], discovered: ModInfo[]): void {
+  const active = new Set(mods.map(mod => mod.packageId))
+  const rows: ModInsertRow[] = mods.map(mod => {
     const hasVersionWarn = mod.warnings.some(w => w.startsWith('unsupportedVersion:'))
     return {
       packageId: mod.packageId,
@@ -77,8 +81,9 @@ export function insertFromManifest(db: Database, manifest: ModsManifest): void {
       rootPath: mod.rootPath,
       assetPath: mod.assetPath,
       loadOrder: mod.loadOrder,
-      inProfile: mod.inProfile,
-      activeFolders: mod.activeFolders,
+      inProfile: true,
+      activeFolders: mod.sync?.activeFolders ?? [],
+      shadowedFiles: mod.sync?.shadowedFiles ?? [],
       warnings: [
         ...mod.warnings,
         ...mod.issues
@@ -89,7 +94,8 @@ export function insertFromManifest(db: Database, manifest: ModsManifest): void {
     }
   })
 
-  for (const extra of manifest.discoveredNotInProfile) {
+  for (const extra of discovered) {
+    if (active.has(extra.packageId)) continue
     rows.push({
       packageId: extra.packageId,
       name: extra.name,
@@ -99,6 +105,7 @@ export function insertFromManifest(db: Database, manifest: ModsManifest): void {
       loadOrder: -1,
       inProfile: false,
       activeFolders: [],
+      shadowedFiles: [],
       warnings: extra.warnings,
       dataCategory: extra.dataCategory ?? null,
     })

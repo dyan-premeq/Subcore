@@ -1,4 +1,3 @@
-import { existsSync } from 'node:fs'
 import { z } from 'zod'
 import { PathSandbox } from '../utils/path-sandbox'
 import { textResponse } from '../utils/mcp-response'
@@ -37,7 +36,7 @@ export async function listDirectory(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
-      if (sandbox.mounts.length === 0 || !sandbox.mounts.some(m => existsSync(m.realDir))) {
+      if (!sandbox.hasSourceRoots) {
         throw new Error(
           'Subcore source mounts not found. Call the "sync_profile" tool or run "bun run sync" first.',
         )

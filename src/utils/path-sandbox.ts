@@ -1,22 +1,22 @@
+import { file } from 'bun'
 import type { Database } from 'bun:sqlite'
 import { existsSync } from 'node:fs'
-import { readdir } from 'node:fs/promises'
-import { join, resolve, sep } from 'node:path'
+import { readdir, stat } from 'node:fs/promises'
+import { join, posix, resolve, sep } from 'node:path'
 import { getMeta } from '../repositories/meta-repo'
 import { listProfileMods } from '../repositories/mods-repo'
 import { compareStrings } from './compare'
-import { decompiledPath } from './env'
+import { decompressText } from './compress'
 import { escapePackageDirName } from './mod-discovery'
 
-export interface SandboxMount {
-  /** Virtual posix prefix without leading/trailing slash (e.g. 'Defs/Core', 'Source', 'Mods/foo.bar'). */
+interface ScopedRoot {
   virtualPrefix: string
-  /** Absolute directory path on disk. */
-  realDir: string
-  /** Layer category used for scope resolution. */
   kind: 'vanilla' | 'mod'
-  /** Lowercase packageId for mod/official mounts. */
   packageId?: string
+}
+
+export interface SandboxMount extends ScopedRoot {
+  realDir: string
 }
 
 export interface VirtualDirEntry {
@@ -57,7 +57,12 @@ export class PathSandbox {
   readonly #byVirtual: readonly SandboxMount[]
   readonly #byReal: readonly SandboxMount[]
 
-  constructor(mounts: readonly SandboxMount[]) {
+  private readonly db: Database
+  private readonly sourceRoots: ScopedRoot[]
+
+  private constructor(db: Database, mounts: SandboxMount[], sourceRoots: ScopedRoot[]) {
+    this.db = db
+    this.sourceRoots = sourceRoots
     const normalized = mounts.map((m): SandboxMount => {
       const virtualPrefix = m.virtualPrefix.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
       if (!virtualPrefix) throw new Error('SandboxMount virtualPrefix must not be empty')
@@ -73,11 +78,12 @@ export class PathSandbox {
     this.#byReal = [...normalized].sort((a, b) => b.realDir.length - a.realDir.length)
   }
 
-  static fromDb(db: Database, decompiledRoot: string = decompiledPath): PathSandbox {
+  static fromDb(db: Database): PathSandbox {
     const gameRoot = getMeta(db, 'game_root')
-    const mounts: SandboxMount[] = [
-      { virtualPrefix: 'Source', realDir: join(decompiledRoot, 'Source'), kind: 'vanilla' },
-    ]
+    const mounts: SandboxMount[] = []
+    const sourceOwners = new Set(db.query<{ modId: number | null }, []>('SELECT DISTINCT modId FROM decompiled_files').all()
+      .map(row => row.modId))
+    const sourceRoots: ScopedRoot[] = sourceOwners.has(null) ? [{ virtualPrefix: 'Source', kind: 'vanilla' }] : []
     for (const row of listProfileMods(db)) {
       if (row.dataCategory) {
         const categoryRoot = row.rootPath || (gameRoot ? join(gameRoot, 'Data', row.dataCategory) : '')
@@ -97,31 +103,61 @@ export class PathSandbox {
           },
         )
       } else if (row.assetPath && row.rootPath) {
-        mounts.push(
-          {
-            virtualPrefix: `${row.assetPath}/Source-decompiled`,
-            realDir: join(decompiledRoot, row.assetPath),
-            kind: 'mod',
-            packageId: row.packageId,
-          },
-          {
-            virtualPrefix: row.assetPath,
-            realDir: row.rootPath,
-            kind: 'mod',
-            packageId: row.packageId,
-          },
-        )
+        mounts.push({ virtualPrefix: row.assetPath, realDir: row.rootPath, kind: 'mod', packageId: row.packageId })
+        if (sourceOwners.has(row.modId)) {
+          sourceRoots.push({ virtualPrefix: `${row.assetPath}/Source-decompiled`, kind: 'mod', packageId: row.packageId })
+        }
       }
     }
-    return new PathSandbox(mounts)
+    return new PathSandbox(db, mounts, sourceRoots)
   }
 
-  get mounts(): readonly SandboxMount[] {
-    return this.#mounts
+  get hasSourceRoots(): boolean {
+    return this.sourceRoots.length > 0 || this.#mounts.some(mount => existsSync(mount.realDir))
+  }
+
+  #sourcePath(cleaned: string, rawPath: string): string | null {
+    const root = /^(Source|Mods\/[^/]+\/Source-decompiled)(?:\/|$)/i.exec(cleaned)?.[1]
+    if (root === undefined) return null
+    const resolved = posix.normalize(cleaned)
+    if (resolved !== root && !resolved.startsWith(root + '/')) throw traversalError(rawPath)
+    const canonical = this.sourceRoots.find(m => m.virtualPrefix.toLowerCase() === root.toLowerCase())?.virtualPrefix
+    return (canonical ?? root) + resolved.slice(root.length)
+  }
+
+  decompiledPaths(scope: string): string[] {
+    const query = this.db.query<{ path: string }, [string, string]>(
+      'SELECT path FROM decompiled_files WHERE path >= ? AND path < ? ORDER BY path',
+    )
+    return scopeRoots(this.sourceRoots, scope).flatMap(({ virtualPrefix }) =>
+      query.all(virtualPrefix + '/', virtualPrefix + '0').map(row => row.path))
+  }
+
+  sourcePrefixes(scope: string): string[] {
+    return scopeRoots(this.sourceRoots, scope).map(root => root.virtualPrefix)
+  }
+
+  async readText(virtualPath: string): Promise<string> {
+    const { cleaned } = this.#cleanVirtual(virtualPath)
+    const sourcePath = this.#sourcePath(cleaned, virtualPath)
+    if (sourcePath !== null) {
+      const row = this.db.query<{ content: Uint8Array }, [string]>('SELECT content FROM decompiled_files WHERE path = ?').get(sourcePath)
+      if (row) return decompressText(row.content)
+      const children = this.db.query('SELECT 1 FROM decompiled_files WHERE path >= ? AND path < ? LIMIT 1')
+        .get(sourcePath + '/', sourcePath + '0')
+      if (children) throw errnoError(`Path is a directory: ${virtualPath}`, 'EISDIR')
+      throw errnoError(`File not found: ${virtualPath}`, 'ENOENT')
+    }
+    const fullPath = this.validateAndResolve(virtualPath)
+    if ((await stat(fullPath)).isDirectory()) throw errnoError(`Path is a directory: ${virtualPath}`, 'EISDIR')
+    return file(fullPath).text()
   }
 
   validateAndResolve(virtualPath: string): string {
     const { cleaned, segments } = this.#cleanVirtual(virtualPath)
+    if (this.#sourcePath(cleaned, virtualPath) !== null || this.#sourcePath(posix.normalize(cleaned), virtualPath) !== null) {
+      throw errnoError(`No disk path: ${virtualPath}`, 'ENOENT')
+    }
     const mount = this.#matchMount(cleaned)
     if (!mount) {
       if (segments.includes('..')) throw traversalError(virtualPath)
@@ -143,6 +179,18 @@ export class PathSandbox {
 
   async listVirtualDir(virtualPath: string = ''): Promise<VirtualDirEntry[]> {
     const { cleaned, segments } = this.#cleanVirtual(virtualPath)
+    const sourcePath = this.#sourcePath(cleaned, virtualPath)
+    if (sourcePath !== null) {
+      const entries = this.db.query<{ path: string }, [string, string]>(
+        'SELECT path FROM decompiled_files WHERE path >= ? AND path < ? ORDER BY path',
+      ).all(sourcePath + '/', sourcePath + '0')
+      if (!entries.length) {
+        const exists = this.db.query('SELECT 1 FROM decompiled_files WHERE path = ?').get(sourcePath)
+        throw exists ? errnoError(`Path is not a directory: ${virtualPath}`, 'ENOTDIR')
+          : errnoError(`Directory not found: ${virtualPath}`, 'ENOENT')
+      }
+      return immediateChildren(sourcePath, entries.map(row => row.path))
+    }
     if (segments.includes('..')) {
       // Allow '..' only when it resolves cleanly inside a matched mount.
       const resolvedReal = this.validateAndResolve(virtualPath)
@@ -153,13 +201,14 @@ export class PathSandbox {
 
     const mount = this.#matchMount(cleaned)
     const children = this.#childMounts(cleaned)
+    const virtualChildren = immediateChildren(cleaned, this.sourceRoots.map(root => root.virtualPrefix + '/'))
 
     if (mount) {
       const realPath = this.validateAndResolve(cleaned)
       const dirents = await readdir(realPath, { withFileTypes: true })
       const byName = new Map<string, VirtualDirEntry>()
       for (const entry of dirents) {
-        if (entry.name.startsWith('.')) continue
+        if (entry.name.startsWith('.') || this.#sourcePath(`${cleaned}/${entry.name}`, virtualPath) !== null) continue
         byName.set(pathKey(entry.name), {
           name: entry.name,
           type: entry.isDirectory() ? 'directory' : 'file',
@@ -173,10 +222,11 @@ export class PathSandbox {
           byName.set(pathKey(name), { name, type: 'directory' })
         }
       }
+      for (const entry of virtualChildren) byName.set(pathKey(entry.name), entry)
       return sortEntries([...byName.values()])
     }
 
-    if (cleaned !== '' && children.length === 0) {
+    if (cleaned !== '' && children.length === 0 && virtualChildren.length === 0) {
       throw errnoError(`Directory not found: ${virtualPath || '/'}`, 'ENOENT')
     }
 
@@ -189,27 +239,12 @@ export class PathSandbox {
         byName.set(pathKey(name), { name, type: 'directory' })
       }
     }
+    for (const entry of virtualChildren) byName.set(pathKey(entry.name), entry)
     return sortEntries([...byName.values()])
   }
 
-  /**
-   * Resolves a search scope ('all', 'vanilla', 'mods', or a packageId / 'Mods/<packageId>')
-   * to its configured SandboxMounts. Returns [] when no active mounts match the scope.
-   */
   resolveScopeMounts(scope: string = 'all'): SandboxMount[] {
-    const trimmed = scope.trim().replace(/^mods\//i, '')
-    const lower = trimmed.toLowerCase()
-    if (lower === '' || lower === 'all') return [...this.#mounts]
-    if (lower === 'vanilla') return this.#mounts.filter(m => m.kind === 'vanilla')
-    if (lower === 'mods') return this.#mounts.filter(m => m.kind === 'mod')
-
-    const escaped = `mods/${escapePackageDirName(lower)}`
-    return this.#mounts.filter(m => {
-      if (m.kind !== 'mod') return false
-      if (m.packageId === lower) return true
-      const vp = m.virtualPrefix.toLowerCase()
-      return vp === escaped || vp.startsWith(escaped + '/')
-    })
+    return scopeRoots(this.#mounts, scope)
   }
 
   /** Rewrites an absolute on-disk path back to its virtual posix path, or null if outside all mounts. */
@@ -219,7 +254,8 @@ export class PathSandbox {
       if (!isWithinDir(resolved, mount.realDir)) continue
       if (samePath(resolved, mount.realDir)) return mount.virtualPrefix
       const offset = mount.realDir.endsWith(sep) ? mount.realDir.length : mount.realDir.length + 1
-      return `${mount.virtualPrefix}/${resolved.slice(offset).replaceAll('\\', '/')}`
+      const virtual = `${mount.virtualPrefix}/${resolved.slice(offset).replaceAll('\\', '/')}`
+      return this.#sourcePath(virtual, virtual) === null ? virtual : null
     }
     return null
   }
@@ -256,6 +292,30 @@ export class PathSandbox {
     const prefix = cleaned.toLowerCase() + '/'
     return this.#mounts.filter(m => m.virtualPrefix.toLowerCase().startsWith(prefix))
   }
+}
+
+function scopeRoots<T extends ScopedRoot>(roots: readonly T[], scope: string): T[] {
+  const lower = scope.trim().replace(/^mods\//i, '').toLowerCase()
+  if (lower === '' || lower === 'all') return [...roots]
+  if (lower === 'vanilla' || lower === 'mods') {
+    return roots.filter(root => root.kind === (lower === 'mods' ? 'mod' : 'vanilla'))
+  }
+  const escaped = `mods/${escapePackageDirName(lower)}`
+  return roots.filter(root => root.kind === 'mod' && (root.packageId === lower ||
+    root.virtualPrefix.toLowerCase() === escaped || root.virtualPrefix.toLowerCase().startsWith(escaped + '/')))
+}
+
+function immediateChildren(parent: string, paths: string[]): VirtualDirEntry[] {
+  const prefix = parent === '' ? '' : parent + '/'
+  const entries = new Map<string, VirtualDirEntry>()
+  for (const path of paths) {
+    if (!path.toLowerCase().startsWith(prefix.toLowerCase())) continue
+    const suffix = path.slice(prefix.length)
+    const [name] = suffix.split('/', 1)
+    if (!name || name.startsWith('.')) continue
+    entries.set(pathKey(name), { name, type: suffix.includes('/') ? 'directory' : 'file' })
+  }
+  return sortEntries([...entries.values()])
 }
 
 function sortEntries(entries: VirtualDirEntry[]): VirtualDirEntry[] {

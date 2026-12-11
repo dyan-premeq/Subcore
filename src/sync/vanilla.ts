@@ -1,40 +1,30 @@
-import { Glob, spawn } from 'bun'
-import { existsSync, mkdirSync, rmSync } from 'node:fs'
+import { existsSync } from 'node:fs'
 import { join } from 'node:path'
-import { resolveManagedDir, stripIlComments } from '../utils/decompile'
+import { decompileAssembly, resolveManagedDir } from '../utils/decompile'
+import { scanCsharpFile, type SourceEntry } from './source-index'
 
 export { resolveManagedDir }
 export const VANILLA_ASSEMBLIES = ['Assembly-CSharp', 'UnityStubs', 'RimWorldWaylith.PrepatcherCompat']
 
-export async function importVanillaSource(gameRoot: string, decompiledDir: string, ilspyCmd: string | null): Promise<void> {
-  const source = join(decompiledDir, 'Source')
-  rmSync(source, { recursive: true, force: true })
-  mkdirSync(source, { recursive: true })
+export async function prepareVanillaSource(gameRoot: string, ilspyCmd: string | null): Promise<SourceEntry[]> {
+  if (!ilspyCmd) {
+    console.warn('[decompile] ilspycmd not found — skipping vanilla assembly decompilation.')
+    return []
+  }
   const managedDir = resolveManagedDir(gameRoot)
   const targets = VANILLA_ASSEMBLIES.filter(name => existsSync(join(managedDir, name + '.dll')))
-  if (!ilspyCmd) {
-    if (targets.length) {
-      console.warn('[decompile] ilspycmd not found — skipping vanilla assembly decompilation.')
-    }
-    return
-  }
-  if (targets.length === 0) return
-
-  console.error(`[sync] Decompiling ${targets.length} vanilla assembly(ies) (${targets.join(', ')})...`)
-  let done = 0
-  await Promise.all(targets.map(async name => {
-    const t0 = performance.now()
-    const dll = join(managedDir, name + '.dll')
-    const out = join(source, name)
-    const proc = spawn([ilspyCmd, '-p', '-r', managedDir, '-o', out, dll, '--disable-updatecheck'], {
-      stdout: 'ignore',
-      stderr: 'pipe',
+  if (targets.length) console.error(`[sync] Decompiling ${targets.length} vanilla assembly(ies) (${targets.join(', ')})...`)
+  const results = await Promise.allSettled(targets.map(async name => {
+    const entries: SourceEntry[] = []
+    const error = await decompileAssembly(ilspyCmd, join(managedDir, name + '.dll'), managedDir, (path, text) => {
+      entries.push(scanCsharpFile(`Source/${name}/${path}`, text, true, true))
     })
-    const [exitCode, stderrText] = await Promise.all([proc.exited, new Response(proc.stderr).text()])
-    if (exitCode !== 0) throw new Error(name + ': ' + stderrText)
-    for (const path of new Glob('**/*.csproj').scanSync({ cwd: out, absolute: true, dot: true })) rmSync(path)
-    for (const path of new Glob('**/*.cs').scanSync({ cwd: out, absolute: true, dot: true })) stripIlComments(path)
-    const secs = ((performance.now() - t0) / 1000).toFixed(1)
-    console.error(`[decompile] [vanilla ${++done}/${targets.length}] ${name} (${secs}s)`)
+    if (error) throw new Error(`${name}: ${error}`)
+    console.error(`[decompile] ${name}: ${entries.length} C# files`)
+    return entries
   }))
+  return results.flatMap(result => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  })
 }

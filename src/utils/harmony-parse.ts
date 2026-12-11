@@ -1,3 +1,5 @@
+import { tokenizeCsharp, type Token } from './csharp-lexer'
+
 // Static Harmony-patch extraction from C# source text (mod Source/ and
 // decompiled assemblies) using a comment- & string-aware C# lexical scanner.
 //
@@ -18,11 +20,6 @@ export interface HarmonyPatchRecord {
   postfix: boolean
   transpiler: boolean
   finalizer: boolean
-}
-
-interface Token {
-  kind: 'id' | 'str' | 'atom' | 'punct'
-  value: string
 }
 
 interface PatchFlags {
@@ -50,29 +47,9 @@ interface ManualTarget {
 
 interface FileScanState {
   patchAllSeen: boolean
-  hasUnresolvedManualPatch: boolean
-  nonTranspilerTargets: { patchClass: string | null; target: ManualTarget }[]
 }
 
 const TYPE_KEYWORDS = new Set(['class', 'struct', 'interface', 'enum', 'record'])
-
-const TWO_CHAR_PUNCT = new Set([
-  '=>',
-  '::',
-  '==',
-  '!=',
-  '<=',
-  '>=',
-  '+=',
-  '-=',
-  '*=',
-  '/=',
-  '%=',
-  '&=',
-  '|=',
-  '^=',
-  '??',
-])
 
 function blankFlags(): PatchFlags {
   return { prefix: false, postfix: false, transpiler: false, finalizer: false }
@@ -95,382 +72,10 @@ export function extractHarmonyPatches(content: string): HarmonyPatchRecord[] {
   const records: HarmonyPatchRecord[] = []
   const state: FileScanState = {
     patchAllSeen: false,
-    hasUnresolvedManualPatch: false,
-    nonTranspilerTargets: [],
   }
   scanNamespaceOrFile(tokens, 0, tokens.length, records, state)
-  if (state.hasUnresolvedManualPatch) {
-    for (const { patchClass, target } of state.nonTranspilerTargets) {
-      pushUniqueManualRecord(records, patchClass, target)
-    }
-  }
   return records
 }
-
-// #region C# Lexical Scanner
-
-function isIdStart(ch: string | undefined): boolean {
-  if (!ch) return false
-  const code = ch.charCodeAt(0)
-  return (
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code > 127
-  )
-}
-
-function isIdPart(ch: string | undefined): boolean {
-  if (!ch) return false
-  const code = ch.charCodeAt(0)
-  return (
-    (code >= 48 && code <= 57) ||
-    (code >= 65 && code <= 90) ||
-    (code >= 97 && code <= 122) ||
-    code === 95 ||
-    code > 127
-  )
-}
-
-function isDigit(ch: string | undefined): boolean {
-  if (!ch) return false
-  const code = ch.charCodeAt(0)
-  return code >= 48 && code <= 57
-}
-
-function unescapeChar(ch: string): string {
-  switch (ch) {
-    case 'n':
-      return '\n'
-    case 'r':
-      return '\r'
-    case 't':
-      return '\t'
-    case '0':
-      return '\0'
-    default:
-      return ch
-  }
-}
-
-function skipCharLiteral(source: string, start: number): number {
-  const n = source.length
-  let i = start + 1
-  while (i < n && source[i] !== '\n' && source[i] !== '\r') {
-    if (source[i] === '\\') {
-      i += i + 1 < n && source[i + 1] !== '\n' && source[i + 1] !== '\r' ? 2 : 1
-    } else if (source[i] === "'") {
-      return i + 1
-    } else {
-      i++
-    }
-  }
-  return i
-}
-
-function scanStringLiteral(
-  source: string,
-  prefixStart: number,
-): { next: number; token: Token } | null {
-  const n = source.length
-  let j = prefixStart
-  let dollars = 0
-  let verbatim = false
-
-  while (j < n && (source[j] === '$' || source[j] === '@')) {
-    if (source[j] === '$') dollars++
-    else verbatim = true
-    j++
-  }
-
-  if (source[j] !== '"') return null
-
-  let quoteCount = 0
-  while (j + quoteCount < n && source[j + quoteCount] === '"') {
-    quoteCount++
-  }
-
-  // C# 11+ raw string literal: """...""" or $"""...""" (never verbatim @"")
-  if (!verbatim && quoteCount >= 3) {
-    let k = j + quoteCount
-    let hasHole = false
-    let value = ''
-
-    while (k < n) {
-      if (source[k] === '"') {
-        let run = 0
-        while (k + run < n && source[k + run] === '"') run++
-        if (run >= quoteCount) {
-          return {
-            next: k + quoteCount,
-            token: hasHole
-              ? { kind: 'atom', value: '' }
-              : { kind: 'str', value },
-          }
-        }
-        value += source.slice(k, k + run)
-        k += run
-        continue
-      }
-
-      if (dollars > 0 && source[k] === '{') {
-        let braces = 0
-        while (k + braces < n && source[k + braces] === '{') braces++
-        if (braces >= dollars) {
-          const literalBraces = braces - dollars
-          if (literalBraces > 0) value += '{'.repeat(literalBraces)
-          hasHole = true
-          k = skipInterpolationHole(source, k + braces, dollars)
-          continue
-        }
-        value += '{'.repeat(braces)
-        k += braces
-        continue
-      }
-
-      value += source[k++]
-    }
-
-    return {
-      next: n,
-      token: hasHole ? { kind: 'atom', value: '' } : { kind: 'str', value },
-    }
-  }
-
-  // Verbatim string: @"..." / $@"..." / @$"..."
-  if (verbatim) {
-    let k = j + 1
-    let value = ''
-    let hasHole = false
-
-    while (k < n) {
-      if (source[k] === '"') {
-        if (source[k + 1] === '"') {
-          value += '"'
-          k += 2
-          continue
-        }
-        k++
-        break
-      }
-      if (dollars > 0 && source[k] === '{') {
-        if (source[k + 1] === '{') {
-          value += '{'
-          k += 2
-          continue
-        }
-        hasHole = true
-        k = skipInterpolationHole(source, k + 1, 1)
-        continue
-      }
-      if (dollars > 0 && source[k] === '}' && source[k + 1] === '}') {
-        value += '}'
-        k += 2
-        continue
-      }
-      value += source[k++]
-    }
-
-    return {
-      next: k,
-      token: hasHole ? { kind: 'atom', value: '' } : { kind: 'str', value },
-    }
-  }
-
-  // Regular / interpolated string: "..." / $"..."
-  let k = j + 1
-  let value = ''
-  let hasHole = false
-
-  while (k < n && source[k] !== '\n' && source[k] !== '\r') {
-    if (source[k] === '\\') {
-      const next = source[k + 1]
-      if (next === undefined || next === '\n' || next === '\r') {
-        k++
-        break
-      }
-      value += unescapeChar(next)
-      k += 2
-      continue
-    }
-    if (source[k] === '"') {
-      k++
-      break
-    }
-    if (dollars > 0 && source[k] === '{') {
-      if (source[k + 1] === '{') {
-        value += '{'
-        k += 2
-        continue
-      }
-      hasHole = true
-      k = skipInterpolationHole(source, k + 1, 1)
-      continue
-    }
-    if (dollars > 0 && source[k] === '}' && source[k + 1] === '}') {
-      value += '}'
-      k += 2
-      continue
-    }
-    value += source[k++]
-  }
-
-  return {
-    next: k,
-    token: hasHole ? { kind: 'atom', value: '' } : { kind: 'str', value },
-  }
-}
-
-function skipInterpolationHole(
-  source: string,
-  start: number,
-  closingBraces: number,
-): number {
-  const n = source.length
-  let i = start
-  let depth = 0
-
-  while (i < n) {
-    const ch = source[i]
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2
-      while (i < n && source[i] !== '\n') i++
-      continue
-    }
-    if (ch === '/' && source[i + 1] === '*') {
-      i += 2
-      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++
-      if (i < n) i += 2
-      continue
-    }
-    if (ch === "'") {
-      i = skipCharLiteral(source, i)
-      continue
-    }
-    if (ch === '"' || ch === '$' || ch === '@') {
-      const str = scanStringLiteral(source, i)
-      if (str) {
-        i = str.next
-        continue
-      }
-    }
-    if (ch === '{') {
-      depth++
-      i++
-      continue
-    }
-    if (ch === '}') {
-      if (depth === 0) {
-        if (closingBraces === 1) return i + 1
-        let run = 0
-        while (i + run < n && source[i + run] === '}') run++
-        if (run >= closingBraces) return i + closingBraces
-        i += run
-        continue
-      }
-      depth--
-      i++
-      continue
-    }
-    i++
-  }
-
-  return i
-}
-
-function tokenizeCsharp(source: string): Token[] {
-  const tokens: Token[] = []
-  const n = source.length
-  let i = 0
-  let lineStart = true
-
-  while (i < n) {
-    const ch = source[i]!
-
-    if (ch === ' ' || ch === '\t' || ch === '\ufeff') {
-      i++
-      continue
-    }
-    if (ch === '\n' || ch === '\r') {
-      lineStart = true
-      i++
-      continue
-    }
-    if (lineStart && ch === '#') {
-      while (i < n && source[i] !== '\n') i++
-      continue
-    }
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2
-      while (i < n && source[i] !== '\n') i++
-      continue
-    }
-    if (ch === '/' && source[i + 1] === '*') {
-      i += 2
-      while (i < n) {
-        if (source[i] === '\n' || source[i] === '\r') lineStart = true
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2
-          break
-        }
-        i++
-      }
-      continue
-    }
-
-    lineStart = false
-
-    if (ch === "'") {
-      i = skipCharLiteral(source, i)
-      tokens.push({ kind: 'atom', value: '' })
-      continue
-    }
-
-    if (ch === '"' || ch === '$' || ch === '@') {
-      const str = scanStringLiteral(source, i)
-      if (str) {
-        tokens.push(str.token)
-        i = str.next
-        continue
-      }
-    }
-
-    if (isIdStart(ch) || (ch === '@' && isIdStart(source[i + 1]))) {
-      const start = ch === '@' ? i + 1 : i
-      let k = start + 1
-      while (k < n && isIdPart(source[k])) k++
-      tokens.push({ kind: 'id', value: source.slice(start, k) })
-      i = k
-      continue
-    }
-
-    if (isDigit(ch)) {
-      let k = i + 1
-      while (k < n && isIdPart(source[k])) k++
-      if (source[k] === '.' && isDigit(source[k + 1])) {
-        k += 2
-        while (k < n && isIdPart(source[k])) k++
-      }
-      tokens.push({ kind: 'atom', value: '' })
-      i = k
-      continue
-    }
-
-    const two = source.slice(i, i + 2)
-    if (TWO_CHAR_PUNCT.has(two)) {
-      tokens.push({ kind: 'punct', value: two })
-      i += 2
-      continue
-    }
-
-    tokens.push({ kind: 'punct', value: ch })
-    i++
-  }
-
-  return tokens
-}
-
-// #endregion
 
 // #region Token Navigation Helpers
 
@@ -1075,11 +680,6 @@ function walkTypeDeclaration(
 
       if (stopVal === '{') {
         const closeBrace = findMatchingToken(tokens, stopIdx, bodyEnd, '{', '}')
-        if (!flags.transpiler) {
-          for (const target of extractManualTargets(tokens, stopIdx + 1, closeBrace)) {
-            state.nonTranspilerTargets.push({ patchClass: className, target })
-          }
-        }
         scanExecutableBody(
           tokens,
           stopIdx + 1,
@@ -1092,11 +692,6 @@ function walkTypeDeclaration(
         idx = closeBrace + 1
       } else if (stopVal === '=>') {
         const semiIdx = scanToTopLevelSemicolon(tokens, stopIdx + 1, bodyEnd)
-        if (!flags.transpiler) {
-          for (const target of extractManualTargets(tokens, stopIdx + 1, semiIdx)) {
-            state.nonTranspilerTargets.push({ patchClass: className, target })
-          }
-        }
         scanExecutableBody(
           tokens,
           stopIdx + 1,
@@ -1388,24 +983,17 @@ function scanExecutableBody(
         const originalArg = selectOriginalPatchArg(patchArgs)
         if (!originalArg) continue
 
-        const directTargets = extractManualTargets(originalArg, 0, originalArg.length)
-        if (directTargets.length > 0) {
-          for (const target of directTargets) {
-            pushUniqueManualRecord(records, currentClass, target)
-          }
-        } else {
+        const flags = manualPatchFlags(patchArgs)
+        let targets = extractManualTargets(originalArg, 0, originalArg.length)
+        if (targets.length === 0) {
           const refVar = extractReferencedVarName(originalArg)
           if (refVar) {
-            const bound = localTargets.get(refVar) ?? classVarTargets.get(refVar)
-            if (bound) {
-              if (localTargets.has(refVar)) consumedVars.add(refVar)
-              for (const target of bound) {
-                pushUniqueManualRecord(records, currentClass, target)
-              }
-            } else {
-              state.hasUnresolvedManualPatch = true
-            }
+            targets = localTargets.get(refVar) ?? classVarTargets.get(refVar) ?? []
+            if (localTargets.has(refVar)) consumedVars.add(refVar)
           }
+        }
+        for (const target of targets.length ? targets : [{ targetType: 'dynamic', targetMethod: null }]) {
+          pushUniqueManualRecord(records, currentClass, target, flags)
         }
       }
     }
@@ -1474,6 +1062,20 @@ function selectOriginalPatchArg(args: Token[][]): Token[] | null {
   if (!first) return null
   if (first[0]?.kind === 'id' && first[1]?.value === ':') return null
   return first
+}
+
+const PATCH_PARAMETERS = ['original', 'prefix', 'postfix', 'transpiler', 'finalizer'] as const
+
+function manualPatchFlags(args: Token[][]): PatchFlags {
+  const flags = blankFlags()
+  for (const [i, arg] of args.entries()) {
+    const named = arg[0]?.kind === 'id' && arg[1]?.value === ':'
+    const name = named ? arg[0]!.value : PATCH_PARAMETERS[i]
+    if (name !== 'prefix' && name !== 'postfix' && name !== 'transpiler' && name !== 'finalizer') continue
+    const value = named ? arg.slice(2) : arg
+    flags[name] = !(value.length === 1 && value[0]?.kind === 'id' && value[0].value === 'null')
+  }
+  return flags
 }
 
 function extractReferencedVarName(arg: Token[]): string | null {
@@ -1664,22 +1266,18 @@ function pushUniqueManualRecord(
   records: HarmonyPatchRecord[],
   patchClass: string | null,
   target: ManualTarget,
+  flags: PatchFlags,
 ): void {
-  if (
-    records.some(
-      r =>
-        r.patchClass === patchClass &&
-        r.targetType === target.targetType &&
-        r.targetMethod === target.targetMethod,
-    )
-  ) {
+  const existing = records.find(r => r.patchClass === patchClass &&
+    r.targetType === target.targetType && r.targetMethod === target.targetMethod)
+  if (!existing) {
+    records.push({ patchClass, ...target, ...flags })
     return
   }
-  const rec = blankRecord()
-  rec.patchClass = patchClass
-  rec.targetType = target.targetType
-  rec.targetMethod = target.targetMethod
-  records.push(rec)
+  existing.prefix ||= flags.prefix
+  existing.postfix ||= flags.postfix
+  existing.transpiler ||= flags.transpiler
+  existing.finalizer ||= flags.finalizer
 }
 
 // #endregion

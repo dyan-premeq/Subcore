@@ -1,7 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
-import { PathSandbox } from './utils/path-sandbox'
-import { readDb } from './utils/db'
+import { readContext, withReadContext } from './utils/db'
 import { searchSource } from './tools/search-source'
 import { readFile } from './tools/read-file'
 import { listDirectory, listDirectoryOutputSchema } from './tools/list-directory'
@@ -72,7 +71,7 @@ function registerTools(server: McpServer) {
         'LAST RESORT full-text regex grep over every XML and C# file. Slow, and it cannot tell a definition from a mention. Prefer find_refs (who references X), search_defs (locate a def), search_harmony (who patches a C# method), search_patches (who patched a def), get_def_details (read one def). Use this only when none of those can express the query.',
       inputSchema: z.strictObject({
         query: z.string().describe(
-          "Regex pattern. A plain identifier (letters/digits/_ only) is matched as a substring via the source index and is fast in any scope; real regex falls back to a full rg scan (slow on scope 'all').",
+          "Regex pattern. Plain identifiers can use the source index. Other patterns scan files on disk and decompiled source in SQLite.",
         ),
         file_pattern: z
           .string()
@@ -90,9 +89,9 @@ function registerTools(server: McpServer) {
           ),
         loaded_only: z
           .boolean()
-          .default(false)
+          .default(true)
           .describe(
-            'true = only files the game actually loads for the current version (skips old version folders and shadowed files). Default false searches everything.',
+            'Default true: search active source and skip inactive version folders and shadowed files. Set false to search all files in the selected scope.',
           ),
         limit: z
           .number()
@@ -104,14 +103,12 @@ function registerTools(server: McpServer) {
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ query, file_pattern, case_sensitive, scope, loaded_only, limit }) => {
-      const db = readDb()
-      return searchSource(db, PathSandbox.fromDb(db), query, case_sensitive, file_pattern, {
+    ({ query, file_pattern, case_sensitive, scope, loaded_only, limit }) =>
+      withReadContext(({ db, sandbox }) => searchSource(db, sandbox, query, case_sensitive, file_pattern, {
         scope,
         loadedOnly: loaded_only,
         limit,
-      })
-    },
+      })),
   )
 
   // tool: read file
@@ -145,7 +142,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ path, start_line, line_count }) =>
-      readFile(PathSandbox.fromDb(readDb()), path, start_line, line_count),
+      withReadContext(({ sandbox }) => readFile(sandbox, path, start_line, line_count)),
   )
 
   // tool: list dir
@@ -171,7 +168,7 @@ function registerTools(server: McpServer) {
       outputSchema: listDirectoryOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ path, limit }) => listDirectory(PathSandbox.fromDb(readDb()), path, limit),
+    ({ path, limit }) => withReadContext(({ sandbox }) => listDirectory(sandbox, path, limit)),
   )
 
   // tool：get def details
@@ -210,7 +207,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ defName, defType, view, mod, dup }) =>
-      getDefDetails(readDb(), defName, defType, { view, mod, dup }),
+      getDefDetails(readContext().db, defName, defType, { view, mod, dup }),
   )
 
   // tool: search defs
@@ -253,7 +250,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ query, defType, mod, limit, dup }) =>
-      searchDefs(readDb(), query, defType, mod, limit, dup),
+      searchDefs(readContext().db, query, defType, mod, limit, dup),
   )
 
   // tool: read csharp symbol
@@ -284,10 +281,8 @@ function registerTools(server: McpServer) {
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ symbol, memberName, file_path }) => {
-      const db = readDb()
-      return readCsharpSymbol(db, PathSandbox.fromDb(db), symbol, memberName, file_path)
-    },
+    ({ symbol, memberName, file_path }) =>
+      withReadContext(({ db, sandbox }) => readCsharpSymbol(db, sandbox, symbol, memberName, file_path)),
   )
 
   // tool: list mods
@@ -320,7 +315,7 @@ function registerTools(server: McpServer) {
       outputSchema: listModsOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ detail, page, packageId }) => listMods(readDb(), { detail, page, packageId }),
+    ({ detail, page, packageId }) => listMods(readContext().db, { detail, page, packageId }),
   )
 
   // tool: search patches
@@ -359,7 +354,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ defName, packageId, opClass, limit }) =>
-      searchPatches(readDb(), { defName, packageId, opClass, limit }),
+      searchPatches(readContext().db, { defName, packageId, opClass, limit }),
   )
 
   // tool: search harmony patches
@@ -373,7 +368,7 @@ function registerTools(server: McpServer) {
         targetType: z
           .string()
           .optional()
-          .describe('Exact patched type name (e.g. `Pawn_InventoryTracker`).'),
+          .describe('Patched type name (e.g. `Pawn_InventoryTracker`). Include the namespace for an exact match.'),
         targetMethod: z
           .string()
           .optional()
@@ -394,7 +389,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ targetType, targetMethod, mod, limit }) =>
-      searchHarmony(readDb(), {
+      searchHarmony(readContext().db, {
         targetType,
         targetMethod,
         packageId: mod,
@@ -412,7 +407,7 @@ function registerTools(server: McpServer) {
       inputSchema: z.strictObject({
         name: z
           .string()
-          .regex(/^[A-Za-z0-9_.]+$/)
+          .regex(/^(?=.*[A-Za-z0-9_])[A-Za-z0-9_.]+$/)
           .describe(
             'Exact identifier: a defName, C# type or method name (e.g. `Gun_Revolver`, `StoreUtility`, `Notify_ItemRemoved`).',
           ),
@@ -420,10 +415,7 @@ function registerTools(server: McpServer) {
       outputSchema: findRefsOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ name }) => {
-      const db = readDb()
-      return findRefs(db, PathSandbox.fromDb(db), name)
-    },
+    ({ name }) => withReadContext(({ db, sandbox }) => findRefs(db, sandbox, name)),
   )
 
   server.registerTool(

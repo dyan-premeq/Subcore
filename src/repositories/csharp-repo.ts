@@ -2,6 +2,7 @@ import type { Database } from 'bun:sqlite'
 import type { SqlNamedParams } from '../types'
 
 export interface CsharpInsertRow {
+  namespace: string
   typeName: string
   /** Virtual posix path ('Source/...', 'Mods/<pkg>/...') */
   filePath: string
@@ -10,6 +11,7 @@ export interface CsharpInsertRow {
 }
 
 export interface CsharpSearchRow {
+  namespace: string
   typeName: string
   filePath: string
   startLine: number
@@ -19,13 +21,14 @@ export interface CsharpSearchRow {
 
 export function replaceCsharpIndex(db: Database, rows: CsharpInsertRow[]): void {
   const insert = db.prepare(`
-    INSERT OR REPLACE INTO csharp_index (typeName, filePath, startLine, modId)
-    VALUES ($typeName, $filePath, $startLine, $modId)
+    INSERT OR REPLACE INTO csharp_index (namespace, typeName, filePath, startLine, modId)
+    VALUES ($namespace, $typeName, $filePath, $startLine, $modId)
   `)
 
   db.transaction((all: CsharpInsertRow[]) => {
     for (const row of all) {
       insert.run({
+        $namespace: row.namespace,
         $typeName: row.typeName,
         $filePath: row.filePath,
         $startLine: row.startLine,
@@ -35,16 +38,17 @@ export function replaceCsharpIndex(db: Database, rows: CsharpInsertRow[]): void 
   })(rows)
 }
 
-export function findCsharpTypes(db: Database, typeName: string): CsharpSearchRow[] {
+export function findCsharpTypes(db: Database, typeName: string, namespace?: string): CsharpSearchRow[] {
+  const namespaceClause = namespace === undefined ? '' : 'AND c.namespace = $namespace'
   return db
     .query<CsharpSearchRow, SqlNamedParams>(
       `
-      SELECT c.typeName, c.filePath, c.startLine, c.modId, m.packageId
+      SELECT c.namespace, c.typeName, c.filePath, c.startLine, c.modId, m.packageId
       FROM csharp_index c
       LEFT JOIN mods m ON m.modId = c.modId
-      WHERE c.typeName = $typeName
-      ORDER BY c.filePath, c.startLine
+      WHERE c.typeName = $typeName ${namespaceClause}
+      ORDER BY c.filePath, c.startLine, c.namespace
     `,
     )
-    .all({ $typeName: typeName })
+    .all(namespace === undefined ? { $typeName: typeName } : { $typeName: typeName, $namespace: namespace })
 }

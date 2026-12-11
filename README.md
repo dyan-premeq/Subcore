@@ -41,7 +41,7 @@ If RimWorld lives outside standard Steam libraries, pass the directory containin
 bun run sync "/path/to/RimWorld"
 ```
 
-> **Timing & storage**: On a 100+ mod pack, the first sync typically takes **several minutes** while decompiling C# assemblies (subsequent unchanged/incremental syncs finish in milliseconds to a few seconds). `<Subcore>/dist/` stores only `index.db`, `mods-manifest.json`, and `decompiled/` (there is no copy of game or mod assets); XML and C# sources are read directly from the game and mod directories, which are never modified.
+> **Storage**: `dist/index.db` stores the index, sync metadata, and compressed decompiled C# source. Subcore reads game and mod files in place. After a successful sync, it removes the old `dist/mods-manifest.json` and `dist/decompiled/` if present.
 > Decompiling RimWorld for mod development is permitted under the [RimWorld EULA](https://rimworldgame.com/eula).
 
 ---
@@ -93,7 +93,7 @@ Create `subcore.profile.json` in the repo root (or pass `--profile`) when you wa
 }
 ```
 
-When following `ModsConfig.xml`, Subcore preserves your exact in-game load order (`autoOrder: false`) and sets `base` to `"core-only"` with explicit DLC entries if only a subset of installed DLCs is active.
+When following `ModsConfig.xml`, Subcore keeps every active package in the listed order, including Core and DLC. In a pinned profile with `autoOrder: false`, it adds only missing packages from `base` at the start. If an explicit profile path does not exist, sync stops with an error.
 
 ### Environment Variables
 
@@ -176,8 +176,8 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 
 ### C# & Source Navigation
 
-- **`read_csharp_symbol`** — Read a C# class, method, or field without knowing its file path (`FoodUtility`, `RimWorld.FoodUtility`, `QuestUtility.IsQuestLodger`, or explicit `memberName`). Resolves across vanilla code and decompiled mod assemblies.
-- **`search_source`** — Search across all XML and C# files with `scope` (`all`, `vanilla`, `mods`, or a `packageId`), `file_pattern`, and `loaded_only` filters. Plain identifiers use the FTS5 index; full regex falls back to `ripgrep`.
+- **`read_csharp_symbol`** — Read a C# type, method, or field by name, for example `RimWorld.FoodUtility` or `QuestUtility.IsQuestLodger`. A qualified type name must match its namespace. Long type results show hidden line ranges. Long member results give a line number for `read_file`.
+- **`search_source`** — Search by `scope` (`all`, `vanilla`, `mods`, or a `packageId`) and `file_pattern`. By default, `loaded_only: true` limits the search to the active files. FTS5 filters candidates for plain identifiers when possible. Other queries scan disk files with `ripgrep` and decompiled files from SQLite.
 - **`read_file`** — Read a specific file from the game, mod, or decompiled sources by relative path and line range.
 - **`list_directory`** — Browse directories across those sources.
 
@@ -194,13 +194,10 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 
 ### Incremental Sync
 
-1. **Content-directory fingerprinting**: Sync hashes the game version, ordered development profile, metadata, and content directories (`About/`, `Defs/`, `Patches/`, `Source/`, `Assemblies/`, `Languages/`, `LoadFolders.xml` — skipping heavy binary assets like `Textures/` and `Sounds/`).
-2. **Portable stat-first fingerprints**: Files are compared by `(mtimeMs, ctimeMs, size)` and only re-read when that tuple changes — the same on Windows, Linux, and macOS (no NTFS USN journal).
-3. **Three-tier incremental updates**:
-   - Per-mod decompilation with `ilspycmd -p` per type, for both vanilla and mods (RimWorld 1.6 and 1.7 layouts), cached by DLL hash.
-   - Per-mod SQLite updates for `mods`, `csharp_index`, `harmony_patches`, and `source_fts` (`contentless_delete=1`). Pure load-order reordering preserves unchanged C#/Harmony/FTS rows.
-   - Globally accurate XML evaluation (`defs` + `patches`) runs only when XML-contributing packages change content or order, a `LoadFolders.xml` selection switches, or a tracked `MayRequire` / `MayRequireAnyOf` / `PatchOperationFindMod` predicate changes outcome.
-4. **Transactional SQLite index updates**: All SQLite updates are committed atomically in a single WAL transaction (`BEGIN IMMEDIATE`) so connected read-only MCP clients continue querying consistent snapshots.
+1. **Fingerprints**: Sync checks the root and active folders for metadata, XML, C# source, and DLLs. It uses file size and timestamps before it reads file contents. `Languages/` and inactive version folders are not part of the fingerprint.
+2. **C# source**: If a mod includes active `.cs` files under `Source/`, sync uses those files and skips its DLLs. Otherwise, `ilspycmd -p` writes to a temporary folder. Sync reads each result once, indexes it, and stores compressed text in SQLite.
+3. **XML**: XML evaluation uses a separate fingerprint for active `Defs/` and `Patches/`. It also responds to changes in the order of XML contributors and in tracked load conditions. Raw XML is compressed; identical final XML uses the same stored copy.
+4. **SQLite**: Preparation and decompilation do not hold the database write lock. Sync publishes the new index in one transaction (`BEGIN IMMEDIATE`).
 
 ### RimWorld Pipeline Fidelity
 

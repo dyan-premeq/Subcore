@@ -1,6 +1,3 @@
-import { file } from 'bun'
-import { existsSync } from 'node:fs'
-import { stat } from 'node:fs/promises'
 import { PathSandbox } from '../utils/path-sandbox'
 import { textResponse } from '../utils/mcp-response'
 
@@ -11,12 +8,7 @@ export async function readFile(
   lineCount: number = 400,
 ) {
   try {
-    const fullPath = sandbox.validateAndResolve(path)
-    const info = await stat(fullPath)
-    if (info.isDirectory()) {
-      throw Object.assign(new Error(`Path is a directory: ${path}`), { code: 'EISDIR' })
-    }
-    const lines = (await file(fullPath).text()).split(/\r?\n/)
+    const lines = (await sandbox.readText(path)).split(/\r?\n/)
     const totalLines = lines.length
 
     if (startLine > totalLines) {
@@ -41,7 +33,7 @@ export async function readFile(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
-      if (sandbox.mounts.length === 0 || !sandbox.mounts.some(m => existsSync(m.realDir))) {
+      if (!sandbox.hasSourceRoots) {
         throw new Error(
           'Subcore source mounts not found. Call the "sync_profile" tool or run "bun run sync" first.',
         )

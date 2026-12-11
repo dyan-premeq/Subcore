@@ -4,8 +4,6 @@ import { existsSync } from 'node:fs'
 import { join, posix, resolve, sep } from 'node:path'
 import { getModByPackageId, listProfileMods } from '../repositories/mods-repo'
 import { findFilesContainingFragment } from '../repositories/source-fts-repo'
-import type { ModsManifest } from '../types'
-import { readManifest } from '../utils/manifest'
 import { textResponse } from '../utils/mcp-response'
 import { PathSandbox, type VirtualRoot } from '../utils/path-sandbox'
 
@@ -23,12 +21,10 @@ export type SearchScope = 'vanilla' | 'mods' | 'all' | string
 export interface SearchSourceOptions {
   /** 'vanilla' | 'mods' | 'all' (default) | a packageId */
   scope?: SearchScope
-  /** true = restrict to the active-corpus files (default false) */
+  /** 默认只搜索当前加载的文件。 */
   loadedOnly?: boolean
   /** max result lines; clamped to MAX_RESULT_LINES (400) */
   limit?: number
-  /** injectable override; read at most once on loadedOnly rg fallback */
-  manifest?: ModsManifest | null
 }
 
 type VirtualFilter = (virtualPath: string) => boolean
@@ -99,13 +95,21 @@ export async function searchSourceImpl(
   caseSensitive: boolean = false,
   filePattern?: string,
   options: SearchSourceOptions = {},
-) {
+): Promise<{ output: string; exceededOutputLimit: boolean; guidance?: string }> {
   const rawScope = options.scope?.trim() ?? 'all'
   const scope = rawScope.replace(/^mods\//i, '') || 'all'
   const lowerScope = scope.toLowerCase()
 
+  let regex: RegExp
+  try {
+    regex = new RegExp(query, caseSensitive ? '' : 'i')
+  } catch (error) {
+    return { output: '', exceededOutputLimit: false, guidance: `Invalid regular expression: ${error instanceof Error ? error.message : error}` }
+  }
+
   const scopeMounts = sandbox.resolveScopeMounts(scope)
-  if (scopeMounts.length === 0) {
+  const sourcePrefixes = sandbox.sourcePrefixes(scope)
+  if (scopeMounts.length === 0 && sourcePrefixes.length === 0) {
     if (lowerScope === 'mods') {
       return {
         output: '',
@@ -140,22 +144,25 @@ export async function searchSourceImpl(
   // is true and the query is a plain identifier (unless explicitly filtering
   // for Languages/).
   const includeLanguages = /languages/i.test(filePattern ?? '')
+  const loadedOnly = options.loadedOnly ?? true
+  const scopePrefixes = lowerScope === 'all'
+    ? null : [...scopeMounts.map(m => m.virtualPrefix), ...sourcePrefixes].map(pathKey)
+  const result = new LineOutput()
   if (
-    options.loadedOnly &&
+    loadedOnly &&
     /^[A-Za-z0-9_]+$/.test(query) &&
     !includeLanguages
   ) {
     const candidates = findFilesContainingFragment(db, query)
     if (candidates !== null) {
-      const scopePrefixes =
-        lowerScope === 'all' ? null : scopeMounts.map(m => pathKey(m.virtualPrefix))
       const matchVirtual = createVirtualFilter(effectivePattern, scopePrefixes, null)
-      return scanCandidates(sandbox, candidates, query, caseSensitive, matchVirtual)
+      await scanCandidates(sandbox, candidates, regex, matchVirtual, result)
+      return result.snapshot()
     }
   }
 
-  const { roots, excludedFiles } = options.loadedOnly
-    ? resolveLoadedRoots(db, sandbox, lowerScope, includeLanguages, options.manifest)
+  const { roots, excludedFiles } = loadedOnly
+    ? resolveLoadedRoots(db, sandbox, lowerScope, includeLanguages)
     : {
         roots: scopeMounts.map(m => ({ virtualPrefix: m.virtualPrefix, realDir: m.realDir })),
         excludedFiles: null,
@@ -163,14 +170,12 @@ export async function searchSourceImpl(
 
   const narrowed = narrowRootsByPattern(sandbox, roots, effectivePattern)
   const realPaths = deduplicateRealPaths(narrowed.map(r => r.realDir).filter(p => existsSync(p)))
-  if (realPaths.length === 0) {
-    return { output: '', exceededOutputLimit: false }
-  }
-
-  const scopePrefixes =
-    lowerScope === 'all' ? null : scopeMounts.map(m => pathKey(m.virtualPrefix))
   const matchVirtual = createVirtualFilter(effectivePattern, scopePrefixes, excludedFiles)
-  return runRg(sandbox, query, caseSensitive, effectivePattern, realPaths, matchVirtual)
+  if (realPaths.length) await runRg(sandbox, query, caseSensitive, effectivePattern, realPaths, matchVirtual, result)
+  if (!result.exceeded) {
+    await scanCandidates(sandbox, sandbox.decompiledPaths(scope), regex, matchVirtual, result)
+  }
+  return result.snapshot()
 }
 
 function resolveLoadedRoots(
@@ -178,9 +183,7 @@ function resolveLoadedRoots(
   sandbox: PathSandbox,
   lowerScope: string,
   includeLanguages: boolean,
-  manifestOverride?: ModsManifest | null,
 ): { roots: VirtualRoot[]; excludedFiles: Set<string> | null } {
-  const manifest = manifestOverride === undefined ? readManifest() : manifestOverride
   const roots: VirtualRoot[] = []
   const seenVirtual = new Set<string>()
   const excluded = new Set<string>()
@@ -208,23 +211,7 @@ function resolveLoadedRoots(
   }
 
   if (lowerScope !== 'vanilla') {
-    const mods = manifest
-      ? manifest.mods
-          .filter(m => m.inProfile && m.assetPath)
-          .map(m => ({
-            packageId: m.packageId,
-            assetPath: m.assetPath,
-            activeFolders: m.activeFolders,
-            shadowedFiles: m.shadowedFiles,
-          }))
-      : listProfileMods(db)
-          .filter(m => m.assetPath)
-          .map(m => ({
-            packageId: m.packageId,
-            assetPath: m.assetPath,
-            activeFolders: m.activeFolders ? (JSON.parse(m.activeFolders) as string[]) : ['.'],
-            shadowedFiles: [] as string[],
-          }))
+    const mods = listProfileMods(db).filter(mod => mod.assetPath)
 
     for (const mod of mods) {
       if (
@@ -235,18 +222,20 @@ function resolveLoadedRoots(
       ) {
         continue
       }
-      for (const item of ['About', 'LoadFolders.xml', 'Source', 'Source-decompiled']) {
+      for (const item of ['About', 'LoadFolders.xml', 'Source']) {
         addVirtual(posix.join(mod.assetPath, item))
       }
       const folderDirs = includeLanguages
         ? ['Defs', 'Patches', 'Languages', 'Source']
         : ['Defs', 'Patches', 'Source']
-      for (const folder of mod.activeFolders) {
+      const activeFolders: string[] = JSON.parse(mod.activeFolders ?? '[]')
+      for (const folder of activeFolders) {
         for (const dir of folderDirs) {
           addVirtual(posix.join(mod.assetPath, folder, dir))
         }
       }
-      for (const shadowed of mod.shadowedFiles) {
+      const shadowedFiles: string[] = JSON.parse(mod.shadowedFiles ?? '[]')
+      for (const shadowed of shadowedFiles) {
         excluded.add(pathKey(`${mod.assetPath}/${shadowed}`))
       }
     }
@@ -351,7 +340,8 @@ async function runRg(
   effectivePattern: string | undefined,
   realPaths: string[],
   matchVirtual: VirtualFilter,
-) {
+  result: LineOutput,
+): Promise<void> {
   const baseArgs = [
     '--with-filename',
     '--line-number',
@@ -374,15 +364,7 @@ async function runRg(
     '--',
   ]
 
-  let combinedOutput = ''
-  let usedBytes = 0
-
   for (const batch of chunkPathsForCmd(realPaths)) {
-    const budget = MAX_OUTPUT_SIZE - usedBytes
-    if (budget <= 0) {
-      return { output: combinedOutput, exceededOutputLimit: true }
-    }
-
     const rgProcess = spawn({
       cmd: ['rg', ...baseArgs, ...batch],
       stdout: 'pipe',
@@ -393,26 +375,18 @@ async function runRg(
       rgProcess.stdout,
       sandbox,
       matchVirtual,
-      budget,
-      combinedOutput.length > 0,
+      result,
       () => rgProcess.kill(),
     )
     const stderrPromise = readStreamWithLimit(rgProcess.stderr, STDERR_CAPTURE_SIZE)
 
-    const [exitCode, stdout, stderr] = await Promise.all([
+    const [exitCode, , stderr] = await Promise.all([
       rgProcess.exited,
       stdoutPromise,
       stderrPromise,
     ])
 
-    if (stdout.text.length > 0) {
-      combinedOutput += stdout.text
-      usedBytes += stdout.bytes
-    }
-
-    if (stdout.exceeded) {
-      return { output: combinedOutput.trimEnd(), exceededOutputLimit: true }
-    }
+    if (result.exceeded) return
 
     if (exitCode !== 0 && exitCode !== 1) {
       const stderrText = stderr.text.trim()
@@ -422,8 +396,6 @@ async function runRg(
       throw new Error(`rg failed with exit code ${exitCode}`)
     }
   }
-
-  return { output: combinedOutput.trimEnd(), exceededOutputLimit: false }
 }
 
 /**
@@ -434,47 +406,59 @@ async function runRg(
 async function scanCandidates(
   sandbox: PathSandbox,
   candidates: string[],
-  query: string,
-  caseSensitive: boolean,
+  regex: RegExp,
   matchVirtual: VirtualFilter,
-) {
-  const regex = new RegExp(query, caseSensitive ? '' : 'i')
-
-  let output = ''
-  let bytes = 0
-  let truncated = false
-
+  result: LineOutput,
+): Promise<void> {
   for (const virtualPath of candidates) {
     if (!matchVirtual(virtualPath)) continue
 
     let text: string
     try {
-      text = await Bun.file(sandbox.validateAndResolve(virtualPath)).text()
+      text = await sandbox.readText(virtualPath)
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       throw error
     }
-    const hits: string[] = []
     let lineNo = 0
     for (const line of text.split(/\r?\n/)) {
-      lineNo += 1
-      if (regex.test(line)) hits.push(`${lineNo}:${line}`)
+      lineNo++
+      if (regex.test(line) && result.add(virtualPath, `${lineNo}:${line}`)) return
     }
-    if (hits.length === 0) continue
+  }
+}
 
-    const block = `${virtualPath}\n${hits.join('\n')}`
-    const chunk = output.length === 0 ? block : `\n\n${block}`
-    const chunkBytes = Buffer.byteLength(chunk)
-    if (bytes + chunkBytes > MAX_OUTPUT_SIZE) {
-      output += Buffer.from(chunk).subarray(0, MAX_OUTPUT_SIZE - bytes).toString()
-      truncated = true
-      break
+/** 有空间才写完整行；只有单行本身超限时才在 UTF-8 字符边界截断。 */
+class LineOutput {
+  private readonly chunks: string[] = []
+  private bytes = 0
+  private lastPath: string | undefined
+  exceeded = false
+
+  add(path: string, line: string): boolean {
+    const prefix = path === this.lastPath ? '\n' : `${this.lastPath === undefined ? '' : '\n\n'}${path}\n`
+    const prefixBytes = Buffer.byteLength(prefix)
+    const lineBytes = Buffer.byteLength(line)
+    const remaining = MAX_OUTPUT_SIZE - this.bytes - prefixBytes
+    if (lineBytes > remaining) {
+      this.exceeded = true
+      if (lineBytes > MAX_OUTPUT_SIZE && remaining > 0) {
+        const bytes = Buffer.from(line)
+        let end = remaining
+        while (end > 0 && (bytes[end]! & 0xc0) === 0x80) end--
+        if (end > 0) this.chunks.push(prefix, bytes.toString('utf8', 0, end))
+      }
+      return true
     }
-    output += chunk
-    bytes += chunkBytes
+    this.chunks.push(prefix, line)
+    this.bytes += prefixBytes + lineBytes
+    this.lastPath = path
+    return false
   }
 
-  return { output, exceededOutputLimit: truncated }
+  snapshot() {
+    return { output: this.chunks.join(''), exceededOutputLimit: this.exceeded }
+  }
 }
 
 export async function searchSource(
@@ -540,61 +524,30 @@ async function readRgFilteredStream(
   stream: ReadableStream<Uint8Array>,
   sandbox: PathSandbox,
   matchVirtual: VirtualFilter,
-  maxBytes: number,
-  hasPriorOutput: boolean,
+  result: LineOutput,
   onLimitReached: () => void,
-): Promise<{ text: string; bytes: number; exceeded: boolean }> {
+): Promise<void> {
   const reader = stream.getReader()
   const decoder = new TextDecoder()
 
   let pending = ''
   let atHeading = true
-  let keepFile = false
-  let pendingHeading: string | null = null
-  let text = ''
-  let bytes = 0
-  let hasEmittedBlock = hasPriorOutput
+  let heading: string | null = null
 
   const processLine = (rawLine: string): boolean => {
     const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
     if (line === '') {
       atHeading = true
-      keepFile = false
-      pendingHeading = null
+      heading = null
       return false
     }
     if (atHeading) {
       atHeading = false
       const virtualPath = sandbox.toVirtualPath(line)
-      if (virtualPath !== null && matchVirtual(virtualPath)) {
-        keepFile = true
-        pendingHeading = virtualPath
-      } else {
-        keepFile = false
-        pendingHeading = null
-      }
+      heading = virtualPath !== null && matchVirtual(virtualPath) ? virtualPath : null
       return false
     }
-    if (!keepFile) return false
-
-    let piece: string
-    if (pendingHeading !== null) {
-      piece = `${hasEmittedBlock ? '\n\n' : ''}${pendingHeading}\n${line}`
-      pendingHeading = null
-      hasEmittedBlock = true
-    } else {
-      piece = `\n${line}`
-    }
-
-    const pieceBytes = Buffer.byteLength(piece)
-    if (bytes + pieceBytes > maxBytes) {
-      text += Buffer.from(piece).subarray(0, maxBytes - bytes).toString()
-      bytes = maxBytes
-      return true
-    }
-    text += piece
-    bytes += pieceBytes
-    return false
+    return heading !== null && result.add(heading, line)
   }
 
   while (true) {
@@ -609,18 +562,13 @@ async function readRgFilteredStream(
       if (processLine(line)) {
         onLimitReached()
         await reader.cancel()
-        return { text, bytes, exceeded: true }
+        return
       }
     }
   }
 
   const tail = pending + decoder.decode()
-  if (tail.length > 0 && processLine(tail)) {
-    onLimitReached()
-    return { text, bytes, exceeded: true }
-  }
-
-  return { text, bytes, exceeded: false }
+  if (tail.length > 0 && processLine(tail)) onLimitReached()
 }
 
 async function readStreamWithLimit(

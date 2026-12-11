@@ -6,7 +6,7 @@
 
 import type { Database } from 'bun:sqlite'
 
-export const SCHEMA_VERSION = 11
+export const SCHEMA_VERSION = 12
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -21,9 +21,31 @@ CREATE TABLE IF NOT EXISTS mods (
   loadOrder     INTEGER NOT NULL,
   inProfile     INTEGER NOT NULL DEFAULT 0,
   activeFolders TEXT,
+  shadowedFiles TEXT,
   warnings      TEXT,
   dataCategory  TEXT
 );
+
+CREATE TABLE IF NOT EXISTS mod_sync_state (
+  packageId TEXT PRIMARY KEY,
+  rootPath TEXT NOT NULL,
+  activeFolders TEXT NOT NULL,
+  effectiveFiles TEXT NOT NULL,
+  shadowedFiles TEXT NOT NULL,
+  fingerprint TEXT NOT NULL,
+  xmlFingerprint TEXT NOT NULL,
+  statFingerprint TEXT NOT NULL,
+  assemblyHashes TEXT NOT NULL,
+  decompileWarnings TEXT NOT NULL,
+  usesHandwrittenSource INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS decompiled_files (
+  path TEXT PRIMARY KEY,
+  modId INTEGER,
+  content BLOB NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_decompiled_mod ON decompiled_files(modId);
 
 CREATE TABLE IF NOT EXISTS defs (
   defName    TEXT NOT NULL,
@@ -32,21 +54,23 @@ CREATE TABLE IF NOT EXISTS defs (
   loadOrder  INTEGER NOT NULL,
   label      TEXT,
   filePath   TEXT,
-  rawXml     TEXT NOT NULL,
+  rawXml     BLOB NOT NULL,
   PRIMARY KEY (defName, defType, modId)
 );
 
 CREATE INDEX IF NOT EXISTS idx_defs_by_name ON defs (defName, defType, loadOrder);
 
 CREATE TABLE IF NOT EXISTS csharp_index (
+  namespace TEXT NOT NULL DEFAULT '',
   typeName  TEXT,
   filePath  TEXT,
   startLine INTEGER,
-  modId     INTEGER,          -- owning mods row; NULL = vanilla decompiled root
-  PRIMARY KEY (typeName, filePath, startLine)
+  modId     INTEGER,          -- NULL 表示原版反编译源码
+  PRIMARY KEY (namespace, typeName, filePath, startLine)
 );
 
 CREATE INDEX IF NOT EXISTS idx_csharp_mod ON csharp_index(modId);
+CREATE INDEX IF NOT EXISTS idx_csharp_type ON csharp_index(typeName, namespace);
 
 CREATE TABLE IF NOT EXISTS patch_ops (
   patchId   INTEGER PRIMARY KEY,
@@ -59,6 +83,12 @@ CREATE TABLE IF NOT EXISTS patch_ops (
   status    TEXT
 );
 
+CREATE TABLE IF NOT EXISTS patch_op_targets (
+  defName TEXT NOT NULL,
+  patchId INTEGER NOT NULL,
+  PRIMARY KEY (defName, patchId)
+);
+
 CREATE TABLE IF NOT EXISTS final_defs (
   defType   TEXT NOT NULL,
   defName   TEXT NOT NULL,
@@ -66,7 +96,7 @@ CREATE TABLE IF NOT EXISTS final_defs (
   loadOrder INTEGER NOT NULL,
   filePath  TEXT NOT NULL,
   label     TEXT,
-  xml       TEXT NOT NULL,
+  xml       BLOB,
   changedBy TEXT NOT NULL,
   PRIMARY KEY (defType, defName)
 );

@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
 import { XmlElement } from 'libxml2-wasm'
-import type { ModsManifest } from '../types'
+import type { SyncMod } from '../types'
 import {
   insertRawDefs,
   insertFinalDefs,
@@ -16,19 +16,20 @@ import type { XmlConditions } from '../utils/xml-conditions'
 
 export async function indexXml(
   db: Database,
-  manifest: ModsManifest,
+  mods: SyncMod[],
   conditions: XmlConditions,
 ): Promise<void> {
-  const files = collectXmlFiles(db, manifest)
-  const active = new Set(manifest.mods.map(mod => packageIdNoSuffix(mod.packageId)))
+  const files = collectXmlFiles(db, mods)
+  const active = new Set(mods.map(mod => packageIdNoSuffix(mod.packageId)))
   const evaluator = new PatchEvaluator({
-    activeModNames: new Set(manifest.mods.map(mod => mod.name)),
+    activeModNames: new Set(mods.map(mod => mod.name)),
     activePackageIds: active,
     onFindMod: names => conditions.findMod(names),
     onMayRequire: (all, any) => conditions.require(all, any),
   })
   try {
     const raw: DefInsertRow[] = []
+    const authored = new Map<string, string>()
     await evaluator.buildTree(files.Defs, ({ modId, loadOrder, filePath }, defs, root) => {
       recordElementRequirement(root, conditions)
       for (const el of defs) {
@@ -37,6 +38,9 @@ export async function indexXml(
         const mayRequire = el.attr('MayRequire')?.value
         const mayRequireAnyOf = el.attr('MayRequireAnyOf')?.value
         if (!defName || !isMayRequireSatisfied(mayRequire, mayRequireAnyOf, active)) continue
+        const rawXml = el.toString({ format: true })
+        const key = JSON.stringify([el.name, defName, modId])
+        if (!authored.has(key)) authored.set(key, rawXml)
         raw.push({
           defType: el.name,
           defName,
@@ -44,14 +48,13 @@ export async function indexXml(
           loadOrder,
           filePath,
           label: directChildText(el, 'label'),
-          rawXml: el.toString({ format: true }),
+          rawXml,
         })
       }
     })
     db.run('DELETE FROM defs')
     insertRawDefs(db, raw)
     await evaluator.applyPatches(files.Patches)
-    db.run('DELETE FROM patch_ops')
     replacePatchOps(db, evaluator.opRecords)
 
     const entries: SurvivingDefNode[] = []
@@ -102,7 +105,9 @@ export async function indexXml(
       })
       const finalRows: FinalDefInsertRow[] = []
       for (const { resolvedEl, ...meta } of winners.values()) {
-        finalRows.push({ ...meta, xml: resolvedEl.toString({ format: true }) })
+        const xml = resolvedEl.toString({ format: true })
+        const key = JSON.stringify([meta.defType, meta.defName, meta.modId])
+        finalRows.push({ ...meta, xml: authored.get(key) === xml ? null : xml })
       }
       db.run('DELETE FROM final_defs')
       insertFinalDefs(db, finalRows)

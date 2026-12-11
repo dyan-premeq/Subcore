@@ -12,9 +12,12 @@ export function replacePatchOps(db: Database, rows: PatchOpInsertRow[]): void {
     VALUES ($modId, $filePath, $seq, $opClass, $xpath, $targetDefs, $status)
   `)
 
+  const insertTarget = db.prepare('INSERT INTO patch_op_targets (defName, patchId) VALUES (?, ?)')
   db.transaction((all: PatchOpInsertRow[]) => {
+    db.run('DELETE FROM patch_op_targets')
+    db.run('DELETE FROM patch_ops')
     for (const row of all) {
-      insert.run({
+      const { lastInsertRowid } = insert.run({
         $modId: row.modId,
         $filePath: row.filePath,
         $seq: row.seq,
@@ -23,6 +26,7 @@ export function replacePatchOps(db: Database, rows: PatchOpInsertRow[]): void {
         $targetDefs: JSON.stringify(row.targetDefs),
         $status: row.status,
       })
+      for (const name of new Set(row.targetDefs)) insertTarget.run(name, lastInsertRowid)
     }
   })(rows)
 }
@@ -43,9 +47,6 @@ export interface PatchOpSearchRow {
 /**
  * Reverse lookup over evaluated patches: which mod's which file and operation
  * touched a def / belongs to a mod / uses an op class. Any filter optional.
- * targetDefs matching is an exact JSON element match ('"defName"' inside the
- * stored JSON array). LIKE metacharacters in defName are ESCAPEd, so '_' in
- * names like Gun_A matches literally (not as a single-char wildcard).
  */
 export function searchPatchOps(
   db: Database,
@@ -55,10 +56,7 @@ export function searchPatchOps(
   const clauses: string[] = []
   const params: SqlNamedParams = { $limit: limit }
 
-  if (filter.defName) {
-    clauses.push("p.targetDefs LIKE $target ESCAPE '\\'")
-    params.$target = `%"${filter.defName.replace(/[\\%_]/g, '\\$&')}"%`
-  }
+  if (filter.defName) params.$defName = filter.defName
   if (filter.packageId) {
     clauses.push('m.packageId = $packageId')
     params.$packageId = filter.packageId.toLowerCase()
@@ -77,6 +75,7 @@ export function searchPatchOps(
              p.xpath, p.targetDefs, p.status,
              COUNT(*) OVER () AS total
       FROM patch_ops p
+      ${filter.defName ? 'JOIN patch_op_targets pt ON pt.patchId = p.patchId AND pt.defName = $defName' : ''}
       JOIN mods m ON m.modId = p.modId
       ${where}
       ORDER BY p.modId, p.filePath, p.seq

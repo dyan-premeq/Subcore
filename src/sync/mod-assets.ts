@@ -1,18 +1,15 @@
-import { readdirSync } from 'node:fs'
-import { basename, extname, join } from 'node:path'
+import { Glob } from 'bun'
+import { existsSync, readdirSync } from 'node:fs'
+import { extname, join } from 'node:path'
 import type { ModInfo } from '../types'
-import { normalizeFolderPath } from '../utils/load-folders'
-import { decompileAssembliesAsync } from '../utils/decompile'
 
-/** Content sections visited at each declared or legacy load root for fingerprinting. */
-const CONTENT_DIRS = ['About', 'Defs', 'Patches', 'Source', 'Assemblies', 'Languages'] as const
+const CONTENT_DIRS = ['About', 'Defs', 'Patches', 'Source', 'Assemblies'] as const
 type ContentDir = (typeof CONTENT_DIRS)[number]
 
 const ALLOWED_EXTS: Record<ContentDir, readonly string[]> = {
   About: ['.xml'],
   Defs: ['.xml'],
   Patches: ['.xml'],
-  Languages: ['.xml', '.txt'],
   Source: ['.cs'],
   Assemblies: ['.dll'],
 }
@@ -21,14 +18,9 @@ const IGNORED_SOURCE_DIRS = new Set(['bin', 'obj'])
 
 const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
 
-/** Visits a mod's content tree for deterministic fingerprinting. */
-export function* modContentTree(mod: ModInfo) {
-  const folders = new Set(['.', 'Common', ...mod.versionDirs].map(pathKey))
-  for (const entries of Object.values(mod.loadFolders)) {
-    for (const entry of entries) {
-      if (entry.folderName) folders.add(pathKey(normalizeFolderPath(entry.folderName)))
-    }
-  }
+/** 仅遍历 Mod 根和启用的加载目录。 */
+export function* modContentTree(mod: ModInfo, activeFolders: string[]) {
+  const folders = new Set(['.', ...activeFolders].map(pathKey))
   const prefixes = new Set<string>()
   for (const folder of folders) {
     const parts = folder.split('/')
@@ -49,7 +41,7 @@ export function* modContentTree(mod: ModInfo) {
         : null
       const destName = contentDir ?? name
       if (entry.isDirectory()) {
-        if (name.startsWith('.')) continue
+        if (name.startsWith('.') && section !== 'Defs' && section !== 'Patches') continue
         if (section === 'Source' && IGNORED_SOURCE_DIRS.has(name.toLowerCase())) continue
         if (!section && !contentDir && !prefixes.has(pathKey(child))) continue
       } else if (entry.isFile()) {
@@ -73,22 +65,24 @@ export function* modContentTree(mod: ModInfo) {
   yield* walk('.', '', null)
 }
 
-export async function decompileMod(
-  ilspyCmd: string | null,
-  assemblies: string[],
-  sourceRoot: string,
-  outDir: string,
-  gameRoot: string,
-  progressTag?: () => string,
-): Promise<string[]> {
-  const stats = await decompileAssembliesAsync(ilspyCmd, assemblies, sourceRoot, outDir, false, gameRoot)
-  const tag = progressTag ? ` ${progressTag()}` : ''
-  if (stats.decompiled || stats.failed.length) {
-    const skippedNote = stats.skipped ? `, ${stats.skipped} skipped` : ''
-    console.error(`[decompile]${tag} ${basename(outDir)}: ${stats.decompiled} decompiled, ${stats.unchanged} unchanged${skippedNote}, ${stats.failed.length} failed.`)
+export function isIgnoredModSourcePath(relativePath: string): boolean {
+  const parts = relativePath.split('/')
+  return parts.some((part, i) => part.startsWith('.') ||
+    (i < parts.length - 1 && IGNORED_SOURCE_DIRS.has(part.toLowerCase())))
+}
+
+export function handwrittenSourcePaths(rootPath: string, activeFolders: string[]): string[] {
+  const paths = new Map<string, string>()
+  for (const folder of new Set(['.', ...activeFolders])) {
+    const prefix = folder === '.' ? 'Source' : `${folder}/Source`
+    const sourceDir = join(rootPath, prefix)
+    if (!existsSync(sourceDir)) continue
+    for (const entry of new Glob('**/*').scanSync({ cwd: sourceDir, onlyFiles: true })) {
+      const relativePath = entry.replaceAll('\\', '/')
+      if (!relativePath.toLowerCase().endsWith('.cs') || isIgnoredModSourcePath(relativePath)) continue
+      const path = `${prefix}/${relativePath}`
+      paths.set(pathKey(path), path)
+    }
   }
-  if (!ilspyCmd && assemblies.length) return ['assemblies not decompiled (ilspycmd not installed)']
-  return stats.failed.length
-    ? [`${stats.failed.length} assembly(ies) failed to decompile: ${stats.failed.join(', ')}`]
-    : []
+  return [...paths.values()]
 }

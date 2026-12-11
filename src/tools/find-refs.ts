@@ -1,4 +1,3 @@
-import { file } from 'bun'
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
 import { textResponse } from '../utils/mcp-response'
@@ -166,7 +165,7 @@ interface SourceGroup {
 
 /**
  * FTS narrows the corpus to files whose token set covers every token of
- * `name`; the exact \\b regex then runs line-by-line over just those files.
+ * `name`; the exact identifier regex then runs line-by-line over just those files.
  */
 async function querySource(
   db: Database,
@@ -174,19 +173,19 @@ async function querySource(
   name: string,
 ): Promise<SourceGroup[]> {
   const escaped = name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-  const pattern = new RegExp(`\\b${escaped}\\b`, 'i')
+  const pattern = new RegExp(`(?<![A-Za-z0-9_])${escaped}(?![A-Za-z0-9_])`, 'i')
 
   const byGroup = new Map<string, SourceHit[]>()
   for (const relativePath of findFilesContaining(db, name)) {
     let text: string
     try {
-      text = await file(sandbox.validateAndResolve(relativePath)).text()
+      text = await sandbox.readText(relativePath)
     } catch (error: unknown) {
       if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
       throw error
     }
     const lines = text.split(/\r?\n/)
-    const tracker = relativePath.endsWith('.xml') ? new XmlPathTracker() : null
+    const tracker = relativePath.toLowerCase().endsWith('.xml') ? new XmlPathTracker() : null
     lines.forEach((text, index) => {
       const masked = tracker?.mask(text) ?? text
       const match = pattern.exec(masked)
@@ -350,15 +349,14 @@ function renderPatches(patches: FindRefsStructured['patches']): string {
 
 function queryHarmony(db: Database, name: string): FindRefsStructured['harmony'] {
   // the repo query ANDs its filters, so query twice and merge on row identity
-  const seen = new Set<string>()
+  const seen = new Set<number>()
   const rows: HarmonySearchRow[] = []
   for (const row of [
     ...searchHarmonyPatches(db, { targetType: name }, MAX_DB_ROWS),
     ...searchHarmonyPatches(db, { targetMethod: name }, MAX_DB_ROWS),
   ]) {
-    const key = `${row.modId}|${row.filePath}|${row.patchClass}|${row.targetType}|${row.targetMethod}`
-    if (seen.has(key)) continue
-    seen.add(key)
+    if (seen.has(row.patchId)) continue
+    seen.add(row.patchId)
     rows.push(row)
   }
   return rows.map(row => ({

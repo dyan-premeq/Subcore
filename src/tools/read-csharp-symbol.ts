@@ -1,6 +1,6 @@
 import type { Database } from 'bun:sqlite'
-import { file } from 'bun'
 import { CSHARP_TYPE_DECLARATION } from '../utils/csharp-type'
+import { maskCsharp } from '../utils/csharp-lexer'
 import { textResponse } from '../utils/mcp-response'
 import { PathSandbox } from '../utils/path-sandbox'
 import { findCsharpTypes, type CsharpSearchRow } from '../repositories/csharp-repo'
@@ -17,6 +17,7 @@ interface CSharpSymbolResult {
   lineCount: number
   code: string
   isTruncated: boolean
+  nextLine?: number
 }
 
 interface ParsedFileCache {
@@ -44,8 +45,7 @@ export async function readCsharpSymbolImpl(
   for (const row of orderedRows) {
     let cached = fileCache.get(row.filePath)
     if (!cached) {
-      const fullPath = sandbox.validateAndResolve(row.filePath)
-      const content = await file(fullPath).text()
+      const content = await sandbox.readText(row.filePath)
       cached = {
         allLines: content.split(/\r?\n/),
         maskedLines: maskCsharp(content).split(/\r?\n/),
@@ -54,24 +54,27 @@ export async function readCsharpSymbolImpl(
     }
 
     const { allLines, maskedLines } = cached
-    const typeBlock = extractScopedBlock(allLines, maskedLines, row.startLine)
+    const startColumn = inlineTypeColumn(maskedLines[row.startLine] ?? '', row.typeName)
+    const typeBlock = extractScopedBlock(allLines, maskedLines, row.startLine, startColumn)
     const blocks = memberName
       ? extractNamedMethods(
           allLines,
           maskedLines,
           row.startLine,
           typeBlock.lineCount,
+          startColumn,
           memberName,
         )
       : [typeBlock]
 
     for (const block of blocks) {
+      const isTruncated = block.lineCount > MAX_LINES_THRESHOLD
+      const code = memberName
+        ? dedentCode(isTruncated ? block.code.split('\n', MAX_LINES_THRESHOLD).join('\n') : block.code)
+        : isTruncated ? generateSignature(block, maskedLines, startColumn) : block.code
       results.push({
-        filePath: row.filePath,
-        startLine: block.startLine,
-        lineCount: block.lineCount,
-        code: memberName ? dedentCode(block.code) : block.code,
-        isTruncated: block.lineCount > MAX_LINES_THRESHOLD,
+        filePath: row.filePath, startLine: block.startLine, lineCount: block.lineCount, code, isTruncated,
+        nextLine: memberName && isTruncated ? block.startLine + MAX_LINES_THRESHOLD + 1 : undefined,
       })
     }
   }
@@ -86,15 +89,16 @@ export async function readCsharpSymbol(
   memberName?: string,
   filePath?: string,
 ) {
-  // csharp_index stores bare type names. Accept Namespace.Type (tail is a type)
-  // and Type.Member (tail is not a type, the segment before it is).
   const segments = symbol.split('.')
-  let typeName = segments.at(-1)!
-  let allRows = findCsharpTypes(db, typeName)
+  const lookup = (parts: string[]) => findCsharpTypes(db, parts.at(-1)!,
+    parts.length > 1 ? parts.slice(0, -1).join('.') : undefined)
+  let typeName = symbol
+  let allRows = lookup(segments)
   if (allRows.length === 0 && segments.length >= 2 && memberName === undefined) {
-    const rows = findCsharpTypes(db, segments.at(-2)!)
+    const typeParts = segments.slice(0, -1)
+    const rows = lookup(typeParts)
     if (rows.length > 0) {
-      typeName = segments.at(-2)!
+      typeName = typeParts.join('.')
       memberName = segments.at(-1)!
       allRows = rows
     }
@@ -155,18 +159,15 @@ export async function readCsharpSymbol(
   let isTruncatedMode = false
 
   for (const result of results) {
-    let finalCode = result.code
-    let header = `// File: ${result.filePath} (Lines ${result.startLine + 1}-${
-      result.startLine + result.lineCount
-    })`
-
-    if (result.isTruncated) {
+    const endLine = result.nextLine === undefined ? result.startLine + result.lineCount : result.nextLine - 1
+    let header = `// File: ${result.filePath} (Lines ${result.startLine + 1}-${endLine})`
+    if (result.isTruncated && result.nextLine === undefined) {
       isTruncatedMode = true
-      finalCode = generateSignature(result.code)
-      header += ` [AUTO-SUMMARY: Hidden method bodies due to size]`
+      header += ' [AUTO-SUMMARY: Hidden method bodies due to size]'
     }
-
-    parts.push(`${header}\n${finalCode}`)
+    const continuation = result.nextLine === undefined ? ''
+      : `\n\n[TRUNCATED] Continue with read_file using path '${result.filePath}', start_line: ${result.nextLine}.`
+    parts.push(`${header}\n${result.code}${continuation}`)
   }
 
   let output = parts.join('\n\n')
@@ -178,257 +179,6 @@ export async function readCsharpSymbol(
 
   return textResponse(output)
 }
-
-// #region C# Comment & String Masking
-
-function skipCharLiteral(source: string, start: number): number {
-  const n = source.length
-  let i = start + 1
-  while (i < n && source[i] !== '\n' && source[i] !== '\r') {
-    if (source[i] === '\\') {
-      i += i + 1 < n && source[i + 1] !== '\n' && source[i + 1] !== '\r' ? 2 : 1
-    } else if (source[i] === "'") {
-      return i + 1
-    } else {
-      i++
-    }
-  }
-  return i
-}
-
-function skipStringLiteral(source: string, prefixStart: number): number {
-  const n = source.length
-  let j = prefixStart
-  let dollars = 0
-  let verbatim = false
-
-  while (j < n && (source[j] === '$' || source[j] === '@')) {
-    if (source[j] === '$') dollars++
-    else verbatim = true
-    j++
-  }
-
-  if (source[j] !== '"') return -1
-
-  let quoteCount = 0
-  while (j + quoteCount < n && source[j + quoteCount] === '"') {
-    quoteCount++
-  }
-
-  // Raw string literal: """...""" / $"""..."""
-  if (!verbatim && quoteCount >= 3) {
-    let k = j + quoteCount
-    while (k < n) {
-      if (source[k] === '"') {
-        let run = 0
-        while (k + run < n && source[k + run] === '"') run++
-        if (run >= quoteCount) return k + quoteCount
-        k += run
-        continue
-      }
-      if (dollars > 0 && source[k] === '{') {
-        let braces = 0
-        while (k + braces < n && source[k + braces] === '{') braces++
-        if (braces >= dollars) {
-          k = skipInterpolationHole(source, k + braces, dollars)
-          continue
-        }
-        k += braces
-        continue
-      }
-      k++
-    }
-    return n
-  }
-
-  // Verbatim string: @"..." / $@"..." / @$"..."
-  if (verbatim) {
-    let k = j + 1
-    while (k < n) {
-      if (source[k] === '"') {
-        if (source[k + 1] === '"') {
-          k += 2
-          continue
-        }
-        return k + 1
-      }
-      if (dollars > 0 && source[k] === '{') {
-        if (source[k + 1] === '{') {
-          k += 2
-          continue
-        }
-        k = skipInterpolationHole(source, k + 1, 1)
-        continue
-      }
-      k++
-    }
-    return n
-  }
-
-  // Regular / interpolated string: "..." / $"..."
-  let k = j + 1
-  while (k < n && source[k] !== '\n' && source[k] !== '\r') {
-    if (source[k] === '\\') {
-      k += k + 1 < n && source[k + 1] !== '\n' && source[k + 1] !== '\r' ? 2 : 1
-      continue
-    }
-    if (source[k] === '"') {
-      return k + 1
-    }
-    if (dollars > 0 && source[k] === '{') {
-      if (source[k + 1] === '{') {
-        k += 2
-        continue
-      }
-      k = skipInterpolationHole(source, k + 1, 1)
-      continue
-    }
-    k++
-  }
-  return k
-}
-
-function skipInterpolationHole(
-  source: string,
-  start: number,
-  closingBraces: number,
-): number {
-  const n = source.length
-  let i = start
-  let depth = 0
-
-  while (i < n) {
-    const ch = source[i]
-    if (ch === '/' && source[i + 1] === '/') {
-      i += 2
-      while (i < n && source[i] !== '\n') i++
-      continue
-    }
-    if (ch === '/' && source[i + 1] === '*') {
-      i += 2
-      while (i < n && !(source[i] === '*' && source[i + 1] === '/')) i++
-      if (i < n) i += 2
-      continue
-    }
-    if (ch === "'") {
-      i = skipCharLiteral(source, i)
-      continue
-    }
-    if (ch === '"' || ch === '$' || ch === '@') {
-      const next = skipStringLiteral(source, i)
-      if (next !== -1) {
-        i = next
-        continue
-      }
-    }
-    if (ch === '{') {
-      depth++
-      i++
-      continue
-    }
-    if (ch === '}') {
-      if (depth === 0) {
-        if (closingBraces === 1) return i + 1
-        let run = 0
-        while (i + run < n && source[i + run] === '}') run++
-        if (run >= closingBraces) return i + closingBraces
-        i += run
-        continue
-      }
-      depth--
-      i++
-      continue
-    }
-    i++
-  }
-
-  return i
-}
-
-/**
- * Replaces comments, preprocessor directives, char literals, and string literals
- * (including multi-line verbatim/raw strings and interpolation holes) with spaces
- * while preserving `\r` and `\n` 1:1 so line indices remain identical.
- */
-function maskCsharp(source: string): string {
-  const chunks: string[] = []
-  const n = source.length
-  let codeStart = 0
-  let i = 0
-  let lineStart = true
-
-  const maskRange = (start: number, end: number) => {
-    if (start > codeStart) chunks.push(source.slice(codeStart, start))
-    chunks.push(source.slice(start, end).replace(/[^\r\n]/g, ' '))
-    codeStart = end
-  }
-
-  while (i < n) {
-    const ch = source[i]!
-
-    if (ch === ' ' || ch === '\t' || ch === '\ufeff') {
-      i++
-      continue
-    }
-    if (ch === '\n' || ch === '\r') {
-      lineStart = true
-      i++
-      continue
-    }
-    if (lineStart && ch === '#') {
-      const start = i
-      while (i < n && source[i] !== '\n') i++
-      maskRange(start, i)
-      continue
-    }
-    if (ch === '/' && source[i + 1] === '/') {
-      const start = i
-      i += 2
-      while (i < n && source[i] !== '\n') i++
-      maskRange(start, i)
-      continue
-    }
-    if (ch === '/' && source[i + 1] === '*') {
-      const start = i
-      i += 2
-      while (i < n) {
-        if (source[i] === '\n' || source[i] === '\r') lineStart = true
-        if (source[i] === '*' && source[i + 1] === '/') {
-          i += 2
-          break
-        }
-        i++
-      }
-      maskRange(start, i)
-      continue
-    }
-
-    lineStart = false
-
-    if (ch === "'") {
-      const end = skipCharLiteral(source, i)
-      maskRange(i, end)
-      i = end
-      continue
-    }
-
-    if (ch === '"' || ch === '$' || ch === '@') {
-      const end = skipStringLiteral(source, i)
-      if (end !== -1) {
-        maskRange(i, end)
-        i = end
-        continue
-      }
-    }
-
-    i++
-  }
-
-  if (codeStart < n) chunks.push(source.slice(codeStart))
-  return chunks.join('')
-}
-
-// #endregion
 
 // #region Scoped Block & Member Extraction
 
@@ -445,10 +195,20 @@ function isInitializerEquals(line: string, idx: number): boolean {
   )
 }
 
+function inlineTypeColumn(line: string, typeName: string): number {
+  for (const match of line.matchAll(/\b(?:class|struct|interface|enum|record(?:\s+(?:class|struct))?)\s+(@?[\p{L}_][\p{L}\p{N}_]*)/gu)) {
+    if (match[1]?.replace(/^@/, '') !== typeName) continue
+    const prefix = line.slice(0, match.index)
+    return Math.max(prefix.lastIndexOf('{'), prefix.lastIndexOf('}'), prefix.lastIndexOf(';')) + 1
+  }
+  return 0
+}
+
 function extractScopedBlock(
   lines: string[],
   maskedLines: string[],
   startLine: number,
+  startColumn: number,
 ): CodeBlock {
   const buffer: string[] = []
   let braceCount = 0
@@ -458,8 +218,9 @@ function extractScopedBlock(
   let foundBrace = false
 
   for (let i = startLine; i < lines.length; i++) {
-    buffer.push(lines[i]!)
-    const masked = maskedLines[i]!
+    const offset = i === startLine ? startColumn : 0
+    buffer.push(lines[i]!.slice(offset))
+    const masked = maskedLines[i]!.slice(offset)
 
     for (let j = 0; j < masked.length; j++) {
       const ch = masked[j]!
@@ -519,11 +280,12 @@ function extractNamedMethods(
   maskedLines: string[],
   typeStartLine: number,
   typeLineCount: number,
+  typeStartColumn: number,
   memberName: string,
 ): CodeBlock[] {
   const blocks: CodeBlock[] = []
   const endLine = Math.min(lines.length, typeStartLine + typeLineCount)
-  const cur: LineCursor = { line: typeStartLine, col: 0 }
+  const cur: LineCursor = { line: typeStartLine, col: typeStartColumn }
 
   const peek = (): string | undefined => {
     while (cur.line < endLine) {
@@ -886,7 +648,6 @@ function extractDeclaredMemberNames(headerText: string): string[] {
   }
 
   // 4. Method / constructor / destructor / delegate (has parameter list '('; skip leading tuple return types)
-  let parenIdx = -1
   let parenDepth = 0
   let angleDepth = 0
   for (let i = 0; i < trimmed.length; i++) {
@@ -894,29 +655,14 @@ function extractDeclaredMemberNames(headerText: string): string[] {
     if (ch === '<') angleDepth++
     else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1)
     else if (ch === '(') {
-      if (parenDepth === 0 && angleDepth === 0) parenIdx = i
+      if (parenDepth === 0 && angleDepth === 0) {
+        const name = parameterListName(trimmed.slice(0, i).trimEnd())
+        if (name !== undefined) return [name]
+      }
       parenDepth++
     } else if (ch === ')') {
       parenDepth = Math.max(0, parenDepth - 1)
     }
-  }
-  if (parenIdx !== -1) {
-    let before = trimmed.slice(0, parenIdx).trimEnd()
-    if (before.endsWith('>')) {
-      let angle = 0
-      for (let i = before.length - 1; i >= 0; i--) {
-        if (before[i] === '>') angle++
-        else if (before[i] === '<') {
-          angle--
-          if (angle === 0) {
-            before = before.slice(0, i).trimEnd()
-            break
-          }
-        }
-      }
-    }
-    const match = /([A-Za-z_]\w*)$/.exec(before)
-    if (match) return [match[1]!]
   }
 
   // 5. Property / event / field (possibly comma-separated declarators `int a, b;`)
@@ -947,6 +693,26 @@ function extractDeclaredMemberNames(headerText: string): string[] {
   return names
 }
 
+function parameterListName(before: string): string | undefined {
+  if (before.endsWith('>')) {
+    let depth = 0
+    for (let i = before.length - 1; i >= 0; i--) {
+      if (before[i] === '>') depth++
+      else if (before[i] === '<' && --depth === 0) {
+        before = before.slice(0, i).trimEnd()
+        break
+      }
+    }
+  }
+  const match = /(@?[A-Za-z_]\w*)$/.exec(before)
+  if (!match) return undefined
+  const name = match[1]!
+  if (/^(?:public|protected|internal|private|static|unsafe|async|extern|volatile|required|partial|readonly|ref|scoped|abstract|sealed|virtual|override|new|delegate|event|const|fixed|void|where|base|this)$/.test(name)) {
+    return undefined
+  }
+  return name.replace(/^@/, '')
+}
+
 // #endregion
 
 // #region Formatting Helpers
@@ -955,14 +721,13 @@ function normalizeFilePath(filePath: string): string {
   return filePath
     .replaceAll('\\', '/')
     .replace(/^\.?\/+/, '')
-    .replace(/^dist\/assets\//, '')
 }
 
 function formatDefinitionList(rows: CsharpSearchRow[]): string {
   return rows
     .map(
       row =>
-        `[${row.packageId ?? 'vanilla'}] ${row.filePath} (line ${row.startLine + 1})`,
+        `[${row.packageId ?? 'vanilla'}] ${row.namespace ? row.namespace + '.' : ''}${row.typeName} — ${row.filePath} (line ${row.startLine + 1})`,
     )
     .join('\n')
 }
@@ -1008,33 +773,27 @@ function countBraceDelta(maskedLine: string): number {
   return delta
 }
 
-function generateSignature(code: string): string {
-  const lines = code.split('\n')
-  const maskedLines = maskCsharp(code).split('\n')
+function generateSignature(block: CodeBlock, maskedLines: string[], startColumn: number): string {
+  const lines = block.code.split('\n')
   const output: string[] = []
-
   let depth = 0
+  let hiddenStart = -1
 
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i]!
-    const masked = maskedLines[i]!
-    const currentLineDepthChange = countBraceDelta(masked)
-
+  for (const [i, line] of lines.entries()) {
+    const index = block.startLine + i
+    const delta = countBraceDelta(maskedLines[index]!.slice(i === 0 ? startColumn : 0))
     if (depth <= 1) {
-      if (depth === 1 && currentLineDepthChange > 0) {
-        output.push(line)
-        if (!masked.includes('}')) {
-          output.push('    // ... implementation hidden ...')
-        }
-      } else {
-        output.push(line)
-      }
-    } else if (depth + currentLineDepthChange <= 1) {
+      output.push(line)
+      if (depth === 1 && depth + delta > 1) hiddenStart = index + 2
+    } else if (depth + delta <= 1) {
       const indent = line.match(/^\s*/)![0]
+      if (hiddenStart !== -1 && hiddenStart <= index) {
+        output.push(`${indent}    // ... implementation hidden (lines ${hiddenStart}-${index}) ...`)
+      }
       output.push(`${indent}}`)
+      hiddenStart = -1
     }
-
-    depth += currentLineDepthChange
+    depth += delta
   }
 
   return output.join('\n')

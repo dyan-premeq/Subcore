@@ -1,5 +1,6 @@
 import type { Database } from 'bun:sqlite'
 import type { SqlNamedParams } from '../types'
+import { compressText, decompressText } from '../utils/compress'
 
 interface DefSourceRow {
   defName: string
@@ -16,7 +17,7 @@ export interface DefInsertRow extends DefSourceRow {
 
 export interface FinalDefInsertRow extends DefSourceRow {
   filePath: string
-  xml: string
+  xml: string | null
   changedBy: number[]
 }
 
@@ -29,7 +30,7 @@ export function insertRawDefs(db: Database, rows: DefInsertRow[]): void {
   `)
   db.transaction(() => {
     for (const row of rows) {
-      insert.run(row.defType, row.defName, row.modId, row.loadOrder, row.filePath, row.label, row.rawXml)
+      insert.run(row.defType, row.defName, row.modId, row.loadOrder, row.filePath, row.label, compressText(row.rawXml))
     }
   })()
 }
@@ -42,7 +43,7 @@ export function insertFinalDefs(db: Database, rows: FinalDefInsertRow[]): void {
   db.transaction(() => {
     for (const row of rows) {
       insert.run(row.defType, row.defName, row.modId, row.loadOrder, row.filePath, row.label,
-        row.xml, JSON.stringify(row.changedBy))
+        row.xml === null ? null : compressText(row.xml), JSON.stringify(row.changedBy))
     }
   })()
 }
@@ -104,10 +105,11 @@ export function getDefDetailsRows(
   const params: SqlNamedParams = { $name: defName }
   if (defType) params.$type = defType
   if (options.mod) params.$mod = options.mod.toLowerCase()
-  return db.query<DefDetailResultRow, SqlNamedParams>(`
+  return db.query<Omit<DefDetailResultRow, 'xml'> & { xml: Uint8Array }, SqlNamedParams>(`
     SELECT d.defType, m.packageId, d.loadOrder, d.filePath,
-           ${raw ? 'd.rawXml AS xml, NULL AS changedBy' : 'd.xml, d.changedBy'}
+           ${raw ? 'd.rawXml AS xml, NULL AS changedBy' : 'COALESCE(d.xml, r.rawXml) AS xml, d.changedBy'}
     FROM ${raw ? 'defs' : 'final_defs'} d JOIN mods m ON m.modId = d.modId
+    ${raw ? '' : 'LEFT JOIN defs r ON r.defName = d.defName AND r.defType = d.defType AND r.modId = d.modId'}
     WHERE d.defName = $name
       ${defType ? 'AND d.defType = $type' : ''}
       ${options.mod ? 'AND m.packageId = $mod' : ''}
@@ -115,7 +117,7 @@ export function getDefDetailsRows(
         SELECT MAX(a.loadOrder) FROM defs a WHERE a.defName = d.defName AND a.defType = d.defType
       )` : ''}
     ORDER BY d.defType, d.loadOrder
-  `).all(params)
+  `).all(params).map(row => ({ ...row, xml: decompressText(row.xml) }))
 }
 
 /** Authored versions of one exact def, even if a patch later changed or removed a version. */

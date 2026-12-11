@@ -1,89 +1,74 @@
 import type { Database } from 'bun:sqlite'
-import { getModByPackageId, insertFromManifest, listProfileMods } from '../repositories/mods-repo'
-import type { ModsManifest } from '../types'
+import { getModByPackageId, listProfileMods, publishMods } from '../repositories/mods-repo'
+import type { ModInfo, SyncMod } from '../types'
 import { conditionResults, XmlConditions, type XmlPredicates } from '../utils/xml-conditions'
 import { hashValues } from './fingerprints'
+import { clearSourcePrefix, indexSourceXml, sourceWriter, type SourceEntry } from './source-index'
+import { indexXml } from './xml-index'
 
-function xmlOwners(manifest: ModsManifest) {
-  return manifest.mods.filter(m => m.dataCategory || m.effectiveFiles.length)
-    .map(m => [m.packageId, m.dataCategory, m.fingerprint])
+function xmlOwners(mods: SyncMod[]): string {
+  return hashValues(mods.filter(mod => mod.dataCategory || mod.sync?.effectiveFiles.length)
+    .map(mod => [mod.packageId, mod.dataCategory, mod.sync?.xmlFingerprint]))
 }
 
-function activeDataCategories(manifest: ModsManifest | null): string {
-  return manifest?.mods
-    .filter(m => m.dataCategory)
-    .map(m => `${m.dataCategory}:${m.rootPath}`)
-    .join('\0') ?? ''
+export interface XmlIndexState {
+  owners: string
+  predicates: XmlPredicates
+  conditions: string
 }
 
 interface IndexUpdate {
-  full: boolean
-  changed: string[]
-  foldersChanged: boolean
+  mods: SyncMod[]
+  discovered: ModInfo[]
+  changed: SyncMod[]
   vanillaXml: boolean
-  vanillaSource: boolean
-  predicates?: XmlPredicates
+  vanillaSource: SourceEntry[] | null
+  handwritten: Map<string, SourceEntry[]>
+  decompiled: Map<string, SourceEntry[]>
+  deletedPrefixes: Set<string>
+  xml?: XmlIndexState
 }
 
-export async function refreshIndexes(
-  db: Database, manifest: ModsManifest, prior: ModsManifest | null, update: IndexUpdate,
-  decompiledDir: string,
-) {
-  const { full, vanillaSource, vanillaXml, foldersChanged, changed } = update
+export async function refreshIndexes(db: Database, update: IndexUpdate) {
+  const { mods, discovered, changed, vanillaXml, vanillaSource } = update
   const before = listProfileMods(db)
-  const mods = manifest.mods
-  const active = new Set(mods.map(m => m.packageId))
-  insertFromManifest(db, manifest)
-  const removed = before.filter(row => row.assetPath && !active.has(row.packageId))
-  const changedPackages = new Set(changed)
-  const changedMods = mods.filter(m => m.assetPath && changedPackages.has(m.packageId))
+  const active = new Set(mods.map(mod => mod.packageId))
+  const removed = before.filter(mod => !active.has(mod.packageId))
+  publishMods(db, mods, discovered)
 
-  const ids: (number | null)[] = [
-    ...removed.map(m => m.modId),
-    ...changedMods.map(m => getModByPackageId(db, m.packageId)!.modId),
-  ]
-  if (vanillaSource) ids.push(null)
-  if (full || vanillaSource || changedMods.length || removed.length) {
-    const { indexCsharp } = await import('./csharp-index')
-    await indexCsharp(db, {
-      decompiledDir,
-      vanillaSource,
-      mods: changedMods,
-      changedIds: ids,
-      clearAll: full,
-    })
+  for (const mod of removed) if (mod.assetPath) clearSourcePrefix(db, mod.assetPath)
+  for (const mod of changed) clearSourcePrefix(db, mod.assetPath, `${mod.assetPath}/Source-decompiled`)
+  for (const prefix of update.deletedPrefixes) clearSourcePrefix(db, prefix)
+  if (vanillaSource !== null) clearSourcePrefix(db, 'Source')
+  if (vanillaXml) {
+    clearSourcePrefix(db, 'Defs')
+    clearSourcePrefix(db, 'Patches')
   }
 
-  const vanillaXmlChanged = full || vanillaXml || activeDataCategories(prior) !== activeDataCategories(manifest)
-  if (full || vanillaSource || vanillaXmlChanged || changedMods.length || removed.length) {
-    console.error('[sync] Indexing full-text source files...')
-    const { indexSourceFiles } = await import('./source-index')
-    const ftsCount = await indexSourceFiles(db, {
-      decompiledDir,
-      vanillaSource,
-      vanillaXmlMods: vanillaXmlChanged ? mods.filter(m => Boolean(m.dataCategory)) : null,
-      changedMods,
-      removedPrefixes: removed.map(m => m.assetPath),
-      clearAll: full,
-    })
-    console.error(`[sync] Indexed ${ftsCount} source files into FTS5.`)
+  const writer = sourceWriter(db)
+  if (vanillaSource !== null) writer.writeCsharp(vanillaSource, null)
+  for (const mod of changed) {
+    const { modId } = getModByPackageId(db, mod.packageId)!
+    writer.writeCsharp(update.handwritten.get(mod.packageId) ?? [], modId)
+    writer.writeCsharp(update.decompiled.get(mod.packageId) ?? [], modId)
   }
+  await indexSourceXml(writer.writeText, vanillaXml ? mods.filter(mod => mod.dataCategory) : [], changed)
 
-  let predicates = update.predicates
-  const xmlRebuilt = !prior || !predicates || vanillaXml || foldersChanged ||
-    hashValues(xmlOwners(prior)) !== hashValues(xmlOwners(manifest)) ||
-    hashValues(conditionResults(predicates, prior.mods)) !== hashValues(conditionResults(predicates, mods))
+  const owners = xmlOwners(mods)
+  let xml = update.xml
+  const xmlRebuilt = !xml || vanillaXml || xml.owners !== owners ||
+    hashValues(conditionResults(xml.predicates, mods)) !== xml.conditions
   if (xmlRebuilt) {
     console.error('[sync] Evaluating XML Defs, PatchOperations & inheritance...')
-    const { indexXml } = await import('./xml-index')
     const trace = new XmlConditions()
-    await indexXml(db, manifest, trace)
-    predicates = trace.snapshot()
-  } else if (before.some(row => manifest.mods[row.loadOrder]?.packageId !== row.packageId)) {
-    // XML owners retain relative order, but a code-only insertion can shift their published order numbers.
+    await indexXml(db, mods, trace)
+    const predicates = trace.snapshot()
+    xml = { owners, predicates, conditions: hashValues(conditionResults(predicates, mods)) }
+  } else if (before.some(row => mods[row.loadOrder]?.packageId !== row.packageId)) {
+    // 插入只含代码的 Mod 时，XML 内容不变，但已发布的加载序号可能改变。
     for (const table of ['defs', 'final_defs']) {
-      db.run('UPDATE ' + table + ' AS d SET loadOrder=m.loadOrder FROM mods m WHERE d.modId=m.modId AND d.loadOrder<>m.loadOrder')
+      db.run(`UPDATE ${table} AS d SET loadOrder=m.loadOrder FROM mods m WHERE d.modId=m.modId AND d.loadOrder<>m.loadOrder`)
     }
   }
-  return { removedMods: removed.map(m => m.packageId), xmlRebuilt, predicates }
+  return { xml: xml!, xmlRebuilt }
 }

@@ -41,7 +41,7 @@ bun run sync
 bun run sync "/path/to/RimWorld"
 ```
 
-> **耗时与存储说明**：百模组级别的整合包首次全量同步需反编译原版与 Mod DLL，通常需要**数分钟**（之后无改动时几十毫秒跳过，单 Mod 改动增量同步通常只需数秒）。`<Subcore>/dist/` 下只存放 `index.db`、`mods-manifest.json` 和 `decompiled/`（不再复制游戏或 Mod 资产）；XML 和 C# 源码直接从游戏与 Mod 目录读取，这些目录不会被修改。
+> **存储**：`dist/index.db` 保存索引、同步元数据和压缩后的反编译源码。Subcore 就地读取游戏和 Mod 文件，不修改这些目录。同步成功后会清理旧的 `dist/mods-manifest.json` 和 `dist/decompiled/`。
 > 根据 [RimWorld EULA](https://rimworldgame.com/eula)，为开发 Mod 反编译游戏代码是允许的。
 
 ---
@@ -93,7 +93,7 @@ bun run sync "/path/to/RimWorld" \
 }
 ```
 
-默认直接跟随 `ModsConfig.xml` 时，Subcore 会设为 `autoOrder: false`，原样保留你在游戏里的排序；如果已安装的 DLC 里只启用了一部分，`base` 会切换为 `"core-only"` 并把启用的 DLC 显式列出来。
+跟随 `ModsConfig.xml` 时，Subcore 按文件顺序加载所有启用的包，包括 Core 和 DLC。手写 profile 设置 `autoOrder: false` 时，只把 `base` 中未列出的包补到开头。显式指定的 profile 路径不存在时，同步报错退出。
 
 ### 环境变量
 
@@ -176,10 +176,10 @@ bun run start:http
 
 ### 看 C# 和源码文件
 
-- **`read_csharp_symbol`** — 知道类名或方法名就能直接读代码，不用先找文件路径。支持 `FoodUtility`、`RimWorld.FoodUtility`、`QuestUtility.IsQuestLodger` 或显式传 `memberName`，原版和 Mod 反编译代码都能查。
-- **`search_source`** — 全文搜 XML 和 C#，支持按 `scope`（`all`、`vanilla`、`mods` 或单个 `packageId`）、`file_pattern` 和 `loaded_only` 过滤。纯标识符直接走 FTS5 索引（很快），正则才会回退到 `ripgrep`。
-- **`read_file`** — 按相对路径和行号读取已导入资产里的文件。
-- **`list_directory`** — 列出资产目录里的文件结构。
+- **`read_csharp_symbol`**：按类型名或成员名读 C# 源码，例如 `RimWorld.FoodUtility` 和 `QuestUtility.IsQuestLodger`。指定命名空间时必须精确匹配。长类型会标出折叠行号，长成员会给出 `read_file` 的续读行号。
+- **`search_source`**：按 `scope`（`all`、`vanilla`、`mods` 或单个 `packageId`）和 `file_pattern` 搜索。默认 `loaded_only: true`，只查已加载的文件。能用 FTS5 缩小范围时先查索引，否则用 `ripgrep` 扫描磁盘文件，并扫描 SQLite 中的反编译源码。
+- **`read_file`**：按虚拟路径和行号读取文件。
+- **`list_directory`**：列出虚拟目录中的文件和子目录。
 
 ### Profile 与索引管理
 
@@ -194,13 +194,10 @@ bun run start:http
 
 ### 增量同步
 
-1. **按内容目录算指纹**：同步时会哈希游戏版本、排序后的 profile、元数据以及实际代码/配置目录（`About/`、`Defs/`、`Patches/`、`Source/`、`Assemblies/`、`Languages/`、`LoadFolders.xml`），跳过 `Textures/` 和 `Sounds/` 这些大体积二进制素材。
-2. **跨平台 stat 优先指纹**：按 `(mtimeMs, ctimeMs, size)` 比较文件，只有这个三元组变化才重新读取内容，Windows、Linux、macOS 行为一致（不依赖 NTFS USN 日志）。
-3. **分层局部更新**：
-   - 单个 Mod 改动时，只重新反编译有变化的 Mod：原版和 Mod 都按类型逐个调用 `ilspycmd -p`（兼容 RimWorld 1.6 / 1.7 目录结构），DLL 哈希没变会复用旧结果。
-   - `mods`、`csharp_index`、`harmony_patches` 和 `source_fts`（`contentless_delete=1`）按 Mod 增量替换；只是调整加载顺序时不会重算这些表。
-   - 只有涉及 XML 的包内容或顺序变了、`LoadFolders.xml` 命中的版本目录变了，或者 `MayRequire` / `MayRequireAnyOf` / `PatchOperationFindMod` 的判断结果变了，才会重跑全局 XML 求值。
-4. **单事务索引提交**：资产原位增量同步，SQLite 变更在单个 WAL 写事务（`BEGIN IMMEDIATE`）里一次性提交，正在查库的只读 MCP 客户端始终读取一致的快照。
+1. **指纹**：只检查根目录和激活目录中的元数据、XML、C# 源码和 DLL。先比较文件时间戳和大小，再决定是否读取文件内容。`Languages/` 和未激活的版本目录不计入指纹。
+2. **C# 源码**：Mod 的 `Source/` 下有激活的 `.cs` 文件时，跳过 DLL 反编译。否则在临时目录调用 `ilspycmd -p`，每个结果只读取一次，用于建索引和压缩入库。
+3. **XML**：激活的 `Defs/` 和 `Patches/` 有独立指纹。参与 XML 加载的包调整顺序或已记录的加载条件改变时，也会重算。原始 XML 压缩入库，内容相同的最终 XML 复用原文。
+4. **SQLite**：准备和反编译阶段不持有数据库写锁。同步在一个事务（`BEGIN IMMEDIATE`）内提交新索引。
 
 ### 贴合 RimWorld 加载规则
 

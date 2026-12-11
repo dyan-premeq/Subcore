@@ -7,11 +7,6 @@ import type { ModInfo } from '../types'
 import { listXmlFiles } from '../utils/load-folders'
 import { compareStrings } from '../utils/compare'
 
-export interface ModFingerprint {
-  fingerprint: string
-  statFingerprint: string
-}
-
 export interface VanillaStatFingerprints {
   xmlStat: string
   sourceStat: string
@@ -30,9 +25,9 @@ export function hashValues(data: unknown): string {
   return digest(JSON.stringify(data))
 }
 
-export function statFingerprintMod(mod: ModInfo): string {
+export function statFingerprintMod(mod: ModInfo, activeFolders: string[]): string {
   const files: [string, number, number, number][] = []
-  for (const dir of modContentTree(mod)) {
+  for (const dir of modContentTree(mod, activeFolders)) {
     for (const entry of dir.entries) {
       const name = join(dir.destDir, entry.destName).replaceAll('\\', '/')
       if (entry.directory) {
@@ -46,17 +41,34 @@ export function statFingerprintMod(mod: ModInfo): string {
   return hashValues(files.sort(([a], [b]) => compareStrings(a, b)))
 }
 
-export function fingerprintMod(mod: ModInfo): string {
+export function fingerprintMod(
+  mod: ModInfo, activeFolders: string[], xmlPaths: string[], assemblyPaths: string[],
+  sourcePaths: Set<string>, sourceBuffers: Map<string, Buffer>,
+) {
   const files: [string, string | null][] = []
-  for (const dir of modContentTree(mod)) {
+  const hashes = new Map<string, string>()
+  for (const dir of modContentTree(mod, activeFolders)) {
     for (const entry of dir.entries) {
       const path = join(dir.srcDir, entry.name)
       const name = join(dir.destDir, entry.destName).replaceAll('\\', '/')
-      const hash = entry.directory ? null : digest(readFileSync(path))
+      const bytes = entry.directory ? null : readFileSync(path)
+      const hash = bytes === null ? null : digest(bytes)
       files.push([name, hash])
+      if (hash !== null && bytes !== null) {
+        const rel = relative(mod.rootPath, path).replaceAll('\\', '/')
+        const key = process.platform === 'win32' ? rel.toLowerCase() : rel
+        hashes.set(key, hash)
+        if (sourcePaths.has(key)) sourceBuffers.set(key, bytes)
+      }
     }
   }
-  return hashValues(files.sort(([a], [b]) => compareStrings(a, b)))
+  const hashFile = (path: string) => hashes.get(process.platform === 'win32' ? path.toLowerCase() : path) ??
+    digest(readFileSync(join(mod.rootPath, path)))
+  return {
+    fingerprint: hashValues(files.sort(([a], [b]) => compareStrings(a, b))),
+    xmlFingerprint: hashValues(xmlPaths.map(path => [path, hashFile(path)])),
+    assemblyHashes: Object.fromEntries(assemblyPaths.map(path => [path, hashFile(path)])),
+  }
 }
 
 function vanillaXmlPaths(mods: ModInfo[]): string[] {

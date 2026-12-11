@@ -1,117 +1,125 @@
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { readFileSync } from 'node:fs'
 import { availableParallelism } from 'node:os'
 import { basename, join } from 'node:path'
-import { decompileMod } from './mod-assets'
-import type { ManifestMod, ModsManifest, ResolvedLoadOrder } from '../types'
-import { HARMONY_LIBRARIES, resolveAssemblyOutputNames } from '../utils/decompile'
+import type { ModSyncState, ResolvedLoadOrder, SyncMod } from '../types'
+import { decompileAssembly, HARMONY_LIBRARIES, resolveAssemblyOutputNames, resolveManagedDir } from '../utils/decompile'
 import { computeEffectiveAssemblies, computeEffectiveFiles, selectLoadFolders } from '../utils/load-folders'
 import { escapePackageDirName } from '../utils/mod-discovery'
-import { digest, type ModFingerprint } from './fingerprints'
+import { fingerprintMod, hashValues, statFingerprintMod } from './fingerprints'
+import { handwrittenSourcePaths } from './mod-assets'
+import { scanCsharpFile, type SourceEntry } from './source-index'
 
-interface DecompileJob {
-  next: ManifestMod
-  baseWarnings: string[]
-  assemblies: string[]
-  sourceRoot: string
-  outDir: string
-}
-
-export async function prepareMods(
-  resolved: ResolvedLoadOrder, fingerprints: Map<string, ModFingerprint>,
-  previous: ModsManifest | null, gameRoot: string, gameVersion: string, ilspy: string | null,
-  decompiledDir: string,
-) {
-  const active = new Set(resolved.ordered.map(m => m.packageId))
-  const before = new Map(previous?.mods.map(m => [m.packageId, m]))
-  const changed: string[] = []
-  let foldersChanged = false
+export function prepareMods(resolved: ResolvedLoadOrder, known: Map<string, ModSyncState>, gameVersion: string) {
+  const active = new Set(resolved.ordered.map(mod => mod.packageId))
   const paths = new Set<string>()
-  const jobs: DecompileJob[] = []
-  const mods = resolved.ordered.map((mod, loadOrder): ManifestMod => {
-    const next: ManifestMod = {
-      ...mod, loadOrder, inProfile: true,
-      assetPath: '', activeFolders: [], effectiveFiles: [], shadowedFiles: [],
-      issues: resolved.issues.filter(i => i.packageId === mod.packageId),
+  const states: ModSyncState[] = []
+  const changed: SyncMod[] = []
+  const handwritten = new Map<string, SourceEntry[]>()
+  let statsRefreshed = false
+
+  const mods = resolved.ordered.map((mod, loadOrder): SyncMod => {
+    const next: SyncMod = {
+      ...mod, loadOrder, assetPath: '', sync: null,
+      issues: resolved.issues.filter(issue => issue.packageId === mod.packageId),
     }
-    const fp = fingerprints.get(mod.packageId)
-    if (!fp) return next
+    if (mod.dataCategory) return next
+
     const dirName = escapePackageDirName(mod.packageId)
     if (!dirName || dirName === '.' || dirName === '..' || paths.has(dirName)) {
       throw new Error('Ambiguous asset directory for ' + mod.packageId)
     }
     paths.add(dirName)
     next.assetPath = 'Mods/' + dirName
-    next.fingerprint = fp.fingerprint
-    next.statFingerprint = fp.statFingerprint
-    next.activeFolders = selectLoadFolders(mod, gameVersion, active)
-    const old = before.get(mod.packageId)
-    const sameFolders = old && JSON.stringify(old.activeFolders) === JSON.stringify(next.activeFolders)
-    if (old && !sameFolders) foldersChanged = true
-    const decompiledOut = join(decompiledDir, next.assetPath)
-    const oldAssemblies = old?.assemblyHashes ? Object.keys(old.assemblyHashes) : []
-    const oldOutputNames = resolveAssemblyOutputNames(oldAssemblies)
-    const expectedDirs = ilspy
-      ? oldAssemblies
-          .filter(dll => !HARMONY_LIBRARIES.has(basename(dll).toLowerCase()))
-          .map(dll => join(decompiledOut, oldOutputNames.get(dll)!))
-      : []
-    const decompiledReady = expectedDirs.length === 0 || (
-      Boolean(old?.decompileWarnings?.length)
-        ? existsSync(decompiledOut)
-        : expectedDirs.every(dir => existsSync(dir))
-    )
-    if (sameFolders && old.fingerprint === next.fingerprint && decompiledReady) {
-      next.effectiveFiles = old.effectiveFiles
-      next.shadowedFiles = old.shadowedFiles
-      next.assemblyHashes = old.assemblyHashes
-      next.decompileWarnings = old.decompileWarnings
-      next.warnings = [...mod.warnings, ...(next.decompileWarnings ?? [])]
+
+    const old = known.get(mod.packageId)
+    const activeFolders = selectLoadFolders(mod, gameVersion, active)
+    const statFingerprint = statFingerprintMod(mod, activeFolders)
+    const sameSelection = old?.rootPath === mod.rootPath &&
+      hashValues(old.activeFolders) === hashValues(activeFolders)
+    let sync: ModSyncState
+    if (sameSelection && old.statFingerprint === statFingerprint) {
+      sync = old
     } else {
-      const files = computeEffectiveFiles(mod.rootPath, next.activeFolders)
-      next.effectiveFiles = files.effective
-      next.shadowedFiles = files.shadowed
-      const assemblies = computeEffectiveAssemblies(mod.rootPath, next.activeFolders)
-      const outputNames = resolveAssemblyOutputNames(assemblies)
-      next.assemblyHashes = {}
-      for (const dll of assemblies) {
-        const hash = digest(readFileSync(join(mod.rootPath, dll)))
-        next.assemblyHashes[dll] = hash
-        const asmName = outputNames.get(dll)!
-        if (old?.assemblyHashes?.[dll] !== hash) {
-          rmSync(join(decompiledOut, asmName), { recursive: true, force: true })
-        }
+      statsRefreshed = true
+      const files = computeEffectiveFiles(mod.rootPath, activeFolders)
+      const assemblies = computeEffectiveAssemblies(mod.rootPath, activeFolders)
+      const sourcePaths = handwrittenSourcePaths(mod.rootPath, activeFolders)
+      const buffers = new Map<string, Buffer>()
+      const pathKey = (path: string) => process.platform === 'win32' ? path.toLowerCase() : path
+      const fingerprints = fingerprintMod(mod, activeFolders, files.effective, assemblies, new Set(sourcePaths.map(pathKey)), buffers)
+      sync = {
+        packageId: mod.packageId, rootPath: mod.rootPath, activeFolders, statFingerprint,
+        effectiveFiles: files.effective, shadowedFiles: files.shadowed,
+        ...fingerprints, usesHandwrittenSource: sourcePaths.length > 0,
+        decompileWarnings: old?.decompileWarnings ?? [],
       }
-      jobs.push({ next, baseWarnings: mod.warnings, assemblies, sourceRoot: mod.rootPath, outDir: decompiledOut })
-      changed.push(mod.packageId)
+      if (!sameSelection || old.fingerprint !== sync.fingerprint || old.xmlFingerprint !== sync.xmlFingerprint ||
+          old.usesHandwrittenSource !== sync.usesHandwrittenSource) {
+        changed.push(next)
+        handwritten.set(mod.packageId, sourcePaths.flatMap(path => {
+          const bytes = buffers.get(pathKey(path)) ?? readFileSync(join(mod.rootPath, path))
+          if (bytes.subarray(0, 8192).includes(0)) return []
+          return [scanCsharpFile(`${next.assetPath}/${path}`, bytes.toString('utf8'), false, false)]
+        }))
+      }
     }
+    states.push(sync)
+    next.sync = sync
+    next.warnings = [...mod.warnings, ...sync.decompileWarnings]
     return next
   })
+  return { mods, states, changed, statsRefreshed, handwritten }
+}
 
-  if (jobs.length > 0) {
-    const withDlls = jobs.filter(j => j.assemblies.length > 0).length
-    if (ilspy && withDlls > 0) {
-      console.error(`[sync] Checking/decompiling C# assemblies across ${withDlls} mod(s)...`)
-    }
-    let cursor = 0
-    let completedDllMods = 0
-    const concurrency = Math.min(availableParallelism(), 6)
-    const workers = Array.from({ length: Math.min(concurrency, jobs.length) }, async () => {
-      while (cursor < jobs.length) {
-        const job = jobs[cursor++]!
-        const warnings = await decompileMod(
-          ilspy,
-          job.assemblies,
-          job.sourceRoot,
-          job.outDir,
-          gameRoot,
-          job.assemblies.length > 0 ? () => `[${++completedDllMods}/${withDlls}]` : undefined,
-        )
-        job.next.decompileWarnings = warnings
-        job.next.warnings = [...job.baseWarnings, ...warnings]
+function assemblyDirs(state: ModSyncState | undefined, assetPath: string): Map<string, string> {
+  if (!state || state.usesHandwrittenSource) return new Map()
+  const assemblies = Object.keys(state.assemblyHashes)
+  const names = resolveAssemblyOutputNames(assemblies)
+  return new Map(assemblies.filter(path => !HARMONY_LIBRARIES.has(basename(path).toLowerCase()))
+    .map(path => [path, `${assetPath}/Source-decompiled/${names.get(path)!}`]))
+}
+
+export async function prepareModDecompilation(
+  changed: SyncMod[], known: Map<string, ModSyncState>, gameRoot: string, ilspy: string | null,
+) {
+  const managedDir = resolveManagedDir(gameRoot)
+  const deletedPrefixes = new Set<string>()
+  const files = new Map<string, SourceEntry[]>()
+  let cursor = 0
+
+  const workers = Array.from({ length: Math.min(availableParallelism(), 6, changed.length) }, async () => {
+    while (cursor < changed.length) {
+      const mod = changed[cursor++]!
+      const state = mod.sync!
+      const old = known.get(mod.packageId)
+      const previous = assemblyDirs(old, mod.assetPath)
+      const next = assemblyDirs(state, mod.assetPath)
+      const result: SourceEntry[] = []
+      const failed: string[] = []
+      for (const [dll, prefix] of previous) {
+        if (next.get(dll) !== prefix) deletedPrefixes.add(prefix)
       }
-    })
-    await Promise.all(workers)
-  }
-
-  return { mods, changed, foldersChanged }
+      for (const [dll, prefix] of next) {
+        if (old?.rootPath === state.rootPath && previous.get(dll) === prefix &&
+            old.assemblyHashes[dll] === state.assemblyHashes[dll] && !old.decompileWarnings.length) continue
+        deletedPrefixes.add(prefix)
+        if (!ilspy) continue
+        const error = await decompileAssembly(ilspy, join(mod.rootPath, dll), managedDir, (path, text) => {
+          result.push(scanCsharpFile(`${prefix}/${path}`, text, false, true))
+        })
+        if (error) {
+          failed.push(basename(dll))
+          console.warn(`[decompile] ${mod.packageId}/${dll}: ${error}`)
+        }
+      }
+      state.decompileWarnings = !ilspy && next.size
+        ? ['assemblies not decompiled (ilspycmd not installed)']
+        : failed.length ? [`${failed.length} assembly(ies) failed to decompile: ${failed.join(', ')}`] : []
+      mod.warnings = [...mod.warnings.slice(0, mod.warnings.length - (old?.decompileWarnings.length ?? 0)), ...state.decompileWarnings]
+      files.set(mod.packageId, result)
+    }
+  })
+  const results = await Promise.allSettled(workers)
+  for (const result of results) if (result.status === 'rejected') throw result.reason
+  return { deletedPrefixes, files }
 }

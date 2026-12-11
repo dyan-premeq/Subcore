@@ -3,9 +3,7 @@ import { join } from 'node:path'
 export const root = join(import.meta.dir, '../../')
 export const distPath = join(root, 'dist')
 
-export const decompiledPath = join(distPath, 'decompiled')
 export const indexDbPath = join(distPath, 'index.db')
-export const modsManifestPath = join(distPath, 'mods-manifest.json')
 
 // #region Optional mod-support configuration (M1)
 // All are environment-overridable; CLI args take precedence over these (see

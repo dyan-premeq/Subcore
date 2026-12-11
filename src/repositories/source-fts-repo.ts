@@ -2,11 +2,12 @@ import type { Database } from 'bun:sqlite'
 import type { SqlNamedParams } from '../types'
 
 /** Vocab expansion cap: beyond this the MATCH expression gets unwieldy, caller falls back to rg. */
-export const MAX_EXPANDED_TERMS = 5000
+export const MAX_EXPANDED_TERMS = 500
 
 /** Files whose token set covers every identifier token of `name` (superset of rg \b hits). */
 export function findFilesContaining(db: Database, name: string): string[] {
   const tokens = name.split(/[^A-Za-z0-9_]+/).filter(Boolean)
+  if (tokens.length === 0) return []
   const query = tokens.map(token => `"${token}"`).join(' AND ')
 
   return db
@@ -40,7 +41,7 @@ export function findFilesContainingFragment(
   // filters exactly, so the fragment is not escaped
   const terms = db
     .query<{ term: string }, SqlNamedParams>(
-      'SELECT term FROM temp.source_fts_vocab WHERE term LIKE $pattern',
+      `SELECT term FROM temp.source_fts_vocab WHERE term LIKE $pattern LIMIT ${MAX_EXPANDED_TERMS + 1}`,
     )
     .all({ $pattern: `%${fragment.toLowerCase()}%` })
     .map(row => row.term)

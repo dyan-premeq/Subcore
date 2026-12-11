@@ -10,6 +10,7 @@ export interface HarmonyInsertRow extends HarmonyPatchRecord {
 // Note: flag columns are INTEGER in SQLite — rows carry 0/1 numbers here;
 // the tool layer converts to booleans.
 export interface HarmonySearchRow {
+  patchId: number
   modId: number | null
   packageId: string | null
   filePath: string
@@ -60,7 +61,9 @@ export function searchHarmonyPatches(
   const params: SqlNamedParams = { $limit: limit }
 
   if (filter.targetType) {
-    clauses.push('p.targetType = $targetType')
+    clauses.push(filter.targetType.includes('.')
+      ? 'p.targetType = $targetType'
+      : "(p.targetType = $targetType OR p.targetType GLOB ('*.' || $targetType))")
     params.$targetType = filter.targetType
   }
   if (filter.targetMethod) {

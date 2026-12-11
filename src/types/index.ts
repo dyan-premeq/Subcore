@@ -1,6 +1,7 @@
 import type { SQLQueryBindings } from 'bun:sqlite'
 
 export interface CsharpIndexRow {
+  namespace: string
   typeName: string
   filePath: string
   startLine: number
@@ -50,7 +51,7 @@ export interface ModInfo {
   dataCategory?: string
 }
 
-export type ProfileBase = 'core-only' | 'all-dlc'
+export type ProfileBase = 'core-only' | 'all-dlc' | 'none'
 
 export interface Profile {
   name: string
@@ -80,34 +81,25 @@ export interface ResolvedLoadOrder {
   issues: LoadOrderIssue[]
 }
 
-export interface ManifestMod extends ModInfo {
-  loadOrder: number
-  inProfile: boolean
-  /** virtual root ('' for builtin/dlc, 'Mods/<pkg>' for mods) */
-  assetPath: string
-  /** selected load folders, descending in-mod priority ('.' = mod root) */
+export interface ModSyncState {
+  packageId: string
+  rootPath: string
   activeFolders: string[]
-  /** files taking part in defs/patch indexing, relative to the mod root */
   effectiveFiles: string[]
-  /** files shadowed by a higher-priority load folder (kept for reference) */
   shadowedFiles: string[]
-  issues: LoadOrderIssue[]
-  /** Present on assets produced by sync. */
-  fingerprint?: string
-  statFingerprint?: string
-  assemblyHashes?: Record<string, string>
-  decompileWarnings?: string[]
+  fingerprint: string
+  xmlFingerprint: string
+  statFingerprint: string
+  assemblyHashes: Record<string, string>
+  decompileWarnings: string[]
+  usesHandwrittenSource: boolean
 }
 
-export interface ModsManifest {
-  generatedAt: string
-  gameRoot?: string
-  gameVersion: string
-  profile: Profile
-  /** in-profile mods, ordered by loadOrder (base first) */
-  mods: ManifestMod[]
-  /** discovered but not in the profile (metadata only, not copied/indexed) */
-  discoveredNotInProfile: ModInfo[]
+export interface SyncMod extends ModInfo {
+  loadOrder: number
+  assetPath: string
+  issues: LoadOrderIssue[]
+  sync: ModSyncState | null
 }
 
 export interface ModsRow {
@@ -120,6 +112,7 @@ export interface ModsRow {
   loadOrder: number
   inProfile: number
   activeFolders: string | null
+  shadowedFiles: string | null
   warnings: string | null
   dataCategory: string | null
 }

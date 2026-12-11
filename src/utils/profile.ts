@@ -5,8 +5,6 @@ import { XmlDocument, XmlElement } from 'libxml2-wasm'
 import type { Profile } from '../types'
 import { modsConfigFromEnv, profilePathFromEnv } from './env'
 import {
-  PRODUCT_PACKAGE_IDS,
-  discoverBaseMods,
   normalizePackageId,
   parseVersionTuple,
 } from './mod-discovery'
@@ -125,18 +123,13 @@ function activeModsFromXml(xml: string): string[] | null {
 }
 
 /**
- * Snapshots the player's active mod list into a profile draft: original order
- * preserved (autoOrder=false), vanilla base stripped from mods.
+ * 保留游戏存档中的原始顺序，不补入未启用的基础包。
  */
-function profileFromModsConfig(activePackageIds: string[], name = 'from-game-config', installedBase?: string[]): Profile {
-  const vanilla = new Set<string>(PRODUCT_PACKAGE_IDS)
-  const active = activePackageIds.map(normalizePackageId)
-  const partialBase = installedBase?.some(id => vanilla.has(id) && !active.includes(id) && id !== PRODUCT_PACKAGE_IDS[0])
-  const dlcs = partialBase ? PRODUCT_PACKAGE_IDS.slice(1).filter(id => active.includes(id)) : []
+function profileFromModsConfig(activePackageIds: string[]): Profile {
   return {
-    name,
-    base: partialBase ? 'core-only' : 'all-dlc',
-    mods: [...dlcs, ...active.filter(id => !vanilla.has(id))],
+    name: 'from-game-config',
+    base: 'none',
+    mods: activePackageIds,
     autoOrder: false,
   }
 }
@@ -175,7 +168,7 @@ function discoverModsConfigPath(platform = process.platform): string | undefined
   return existsSync(path) ? path : undefined
 }
 
-function loadModsConfigProfile(configPath: string, gameRoot?: string): Profile {
+function loadModsConfigProfile(configPath: string): Profile {
   if (!existsSync(configPath)) {
     throw new Error(`Could not read ModsConfig.xml at ${configPath}.`)
   }
@@ -188,14 +181,12 @@ function loadModsConfigProfile(configPath: string, gameRoot?: string): Profile {
   if (active === null) {
     throw new Error(`Invalid ModsConfig.xml at ${configPath}.`)
   }
-  const installed = gameRoot ? discoverBaseMods({ gameRoot }).map(mod => mod.packageId) : undefined
-  return profileFromModsConfig(active, 'from-game-config', installed)
+  return profileFromModsConfig(active)
 }
 
 export interface ResolveSyncProfileOptions {
   profilePath?: string
   modsConfigPath?: string
-  gameRoot?: string
   defaultProfilePath?: string
 }
 
@@ -208,20 +199,24 @@ export function resolveSyncProfile(options: ResolveSyncProfileOptions = {}): Loa
   if (options.profilePath !== undefined) {
     if (existsSync(options.profilePath)) return loadProfile(options.profilePath)
     if (options.modsConfigPath !== undefined) {
-      return { profile: loadModsConfigProfile(options.modsConfigPath, options.gameRoot), exists: false, warnings: [] }
+      return { profile: loadModsConfigProfile(options.modsConfigPath), exists: false, warnings: [] }
     }
-    return loadProfile(options.profilePath)
+    throw new Error(`Could not read Subcore profile at ${options.profilePath}.`)
   }
   if (options.modsConfigPath !== undefined) {
-    return { profile: loadModsConfigProfile(options.modsConfigPath, options.gameRoot), exists: false, warnings: [] }
+    return { profile: loadModsConfigProfile(options.modsConfigPath), exists: false, warnings: [] }
   }
-  const pinnedPath = process.env.SUBCORE_PROFILE ?? options.defaultProfilePath ?? profilePathFromEnv()
-  if (process.env.SUBCORE_PROFILE !== undefined || existsSync(pinnedPath)) {
+  const envProfile = process.env.SUBCORE_PROFILE
+  const pinnedPath = envProfile ?? options.defaultProfilePath ?? profilePathFromEnv()
+  if (envProfile !== undefined && !existsSync(pinnedPath)) {
+    throw new Error(`Could not read Subcore profile (SUBCORE_PROFILE) at ${pinnedPath}.`)
+  }
+  if (existsSync(pinnedPath)) {
     return loadProfile(pinnedPath)
   }
   const discoveredConfig = discoverModsConfigPath()
   if (discoveredConfig) {
-    return { profile: loadModsConfigProfile(discoveredConfig, options.gameRoot), exists: false, warnings: [] }
+    return { profile: loadModsConfigProfile(discoveredConfig), exists: false, warnings: [] }
   }
   return { profile: vanillaProfile(), exists: false, warnings: [] }
 }

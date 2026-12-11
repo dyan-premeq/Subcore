@@ -17,13 +17,8 @@ export interface ResolveProfileOrderOptions {
 }
 
 /**
- * Resolves the dev-time load order for a profile:
- * - Core anchored at 0, official DLCs follow in ProductPackageIDs order;
- * - community mods topologically sorted by modDependencies/loadAfter/loadBefore
- *   (Kahn's algorithm with lexicographic tie-break -> deterministic);
- * - dependency cycles are collapsed (SCC, members inlined lexicographically)
- *   and reported as issues instead of failing;
- * - autoOrder=false keeps the declared array order (Core still anchored).
+ * 手动顺序只在开头补入未列出的基础包；自动顺序对所有启用包做拓扑排序。
+ * 循环依赖折叠为 SCC，按包名输出组内成员并报告问题。
  */
 export function resolveProfileOrder(
   discovered: ModInfo[],
@@ -42,19 +37,17 @@ export function resolveProfileOrder(
     }
   }
 
-  // -- vanilla base (Core + optional DLCs), always present and anchored
+  // 只有手工 profile 才隐式启用基础包。
   const base: ModInfo[] = []
   const core = byId.get(CORE_PACKAGE_ID)
-  if (core) base.push(core)
+  if (core && profile.base !== 'none') base.push(core)
   if (profile.base === 'all-dlc') {
     const dlcs = PRODUCT_PACKAGE_IDS.filter(id => id !== CORE_PACKAGE_ID)
       .map(id => byId.get(id))
       .filter((m): m is ModInfo => m !== undefined)
     base.push(...dlcs)
   }
-  const baseIds = new Set(base.map(m => m.packageId))
-
-  // -- community selection
+  const declared = new Set<string>()
   const selected: ModInfo[] = []
   for (const rawId of profile.mods) {
     const id = normalizePackageId(rawId)
@@ -67,7 +60,9 @@ export function resolveProfileOrder(
       })
       continue
     }
-    // RimWorld 1.7 ModsConfig.DeactivateNotInstalledMods keeps installed active mods regardless of supportedVersions.
+    if (declared.has(id)) continue
+    declared.add(id)
+    // ModsConfig.DeactivateNotInstalledMods 不按 supportedVersions 停用已安装的 Mod。
     if (!isVersionSupported(mod, opts.gameVersion)) {
       issues.push({
         packageId: id,
@@ -75,21 +70,13 @@ export function resolveProfileOrder(
         detail: `mod does not list game version ${opts.gameVersion} in supportedVersions`,
       })
     }
-    if (baseIds.has(id)) continue // already provided by the vanilla base
     selected.push(mod)
   }
 
-  const activeSet = new Set<string>([
-    ...Array.from(baseIds),
-    ...selected.map(m => m.packageId),
-  ])
-
-  if (!profile.autoOrder) {
-    // manual mode: declared order wins (Core still anchored at 0)
-    const ordered = [...base, ...selected]
-    collectStaticIssues(selected, activeSet, issues)
-    return { ordered, issues }
-  }
+  const active = [...base.filter(mod => !declared.has(mod.packageId)), ...selected]
+  const activeSet = new Set(active.map(mod => mod.packageId))
+  collectStaticIssues(active, activeSet, issues)
+  if (!profile.autoOrder) return { ordered: active, issues }
 
   // -- graph edges (b -> a means "b loads before a")
   const incoming = new Map<string, Set<string>>()
@@ -101,9 +88,7 @@ export function resolveProfileOrder(
     }
     return set
   }
-  for (const mod of selected) {
-    ensure(mod.packageId)
-  }
+  for (const mod of active) ensure(mod.packageId)
 
   const addEdge = (before: string, after: string) => {
     if (before === after) return
@@ -111,40 +96,18 @@ export function resolveProfileOrder(
     ensure(after).add(before)
   }
 
-  for (const mod of selected) {
-    for (const dep of mod.dependencies) {
-      const depId = packageIdNoSuffix(dep.packageId)
-      if (activeSet.has(depId)) addEdge(depId, mod.packageId)
-      else {
-        issues.push({
-          packageId: mod.packageId,
-          kind: 'missing-dependency',
-          detail: `missing dependency "${dep.packageId}"${dep.displayName ? ` (${dep.displayName})` : ''}`,
-        })
-      }
-    }
+  for (const id of PRODUCT_PACKAGE_IDS) addEdge(CORE_PACKAGE_ID, id)
+  for (const mod of active) {
+    for (const dep of mod.dependencies) addEdge(packageIdNoSuffix(dep.packageId), mod.packageId)
     for (const after of mod.loadAfter) {
       addEdge(packageIdNoSuffix(after), mod.packageId)
     }
     for (const before of mod.loadBefore) {
       addEdge(mod.packageId, packageIdNoSuffix(before))
     }
-    for (const incompatible of mod.incompatibleWith) {
-      const otherId = packageIdNoSuffix(incompatible)
-      if (activeSet.has(otherId)) {
-        // report once per pair
-        if (mod.packageId < otherId) {
-          issues.push({
-            packageId: mod.packageId,
-            kind: 'incompatible-with',
-            detail: `incompatible with "${otherId}" but both are in the profile`,
-          })
-        }
-      }
-    }
   }
 
-  const ordered = [...base, ...kahnWithSccFallback(selected, incoming, issues)]
+  const ordered = kahnWithSccFallback(active, incoming, issues)
   return { ordered, issues }
 }
 
@@ -153,8 +116,7 @@ export function resolveProfileOrder(
 /**
  * Kahn's algorithm over the SCC condensation:
  * - every node belongs to an SCC (singletons for acyclic nodes);
- * - SCCs with no unsatisfied incoming edges are emitted in lexicographic
- *   order of their key (smallest member packageId);
+ * - 可选的 SCC 优先按官方包顺序，其余按最小成员包名字典序；
  * - members of one SCC are inlined in lexicographic order and reported as a
  *   cycle issue — mirroring the game's "load anyway" philosophy.
  */
@@ -172,7 +134,9 @@ function kahnWithSccFallback(
     for (const member of members) sccOf.set(member, index)
   })
 
-  const sccKey = (members: string[]) => members[0] // members are sorted
+  const baseRank = new Map<string, number>(PRODUCT_PACKAGE_IDS.map((id, rank) => [id, rank]))
+  const sccKey = (members: string[]) => members[0]
+  const sccRank = (members: string[]) => Math.min(...members.map(id => baseRank.get(id) ?? Infinity))
   const sortedSccs = sccs.map(members => Array.from(members).sort())
   const sccIncoming = new Map<number, Set<number>>()
   for (let i = 0; i < sortedSccs.length; i++) sccIncoming.set(i, new Set())
@@ -191,11 +155,12 @@ function kahnWithSccFallback(
   const remaining = new Set(sortedSccs.map((_, i) => i))
 
   while (remaining.size > 0) {
-    // pick the lexicographically smallest ready SCC (deterministic)
     let best = -1
     for (const index of remaining) {
-      const ready = Array.from(sccIncoming.get(index)!).every(dep => emittedScc.has(dep))
-      if (ready && (best === -1 || sccKey(sortedSccs[index]) < sccKey(sortedSccs[best]))) {
+      if (!Array.from(sccIncoming.get(index)!).every(dep => emittedScc.has(dep))) continue
+      const rank = sccRank(sortedSccs[index])
+      const bestRank = best === -1 ? Infinity : sccRank(sortedSccs[best])
+      if (best === -1 || rank < bestRank || (rank === bestRank && sccKey(sortedSccs[index]) < sccKey(sortedSccs[best]))) {
         best = index
       }
     }
@@ -309,9 +274,8 @@ function collectStaticIssues(
         })
       }
     }
-    for (const incompatible of mod.incompatibleWith) {
-      const otherId = packageIdNoSuffix(incompatible)
-      if (activeSet.has(otherId) && mod.packageId < otherId) {
+    for (const otherId of new Set(mod.incompatibleWith.map(packageIdNoSuffix))) {
+      if (activeSet.has(otherId)) {
         issues.push({
           packageId: mod.packageId,
           kind: 'incompatible-with',
