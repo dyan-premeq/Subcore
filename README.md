@@ -63,7 +63,8 @@ If RimWorld lives outside standard Steam libraries, pass the directory containin
 bun run sync "/path/to/RimWorld"
 ```
 
-> **Storage** `dist/index.db` stores indexes, sync metadata, and compressed XML, authored C#, and decompiled C#. Run `bun run sync` to rebuild the index. Sync leaves the game and mod directories untouched.
+> `dist/index.db` stores indexes, sync metadata, and compressed XML, authored C#, and decompiled C#. Run `bun run sync` to rebuild the index.
+>
 > Decompiling RimWorld for mod development is permitted under the [RimWorld EULA](https://rimworldgame.com/eula).
 
 ---
@@ -198,7 +199,7 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 ### Patch & Hook Reverse-Lookup
 
 - **`search_patches`** filters by `defName`, `packageId` or `opClass`. Use `unresolvedOnly: true` alone to list unsupported custom operations and evaluation errors, including those with unknown targets.
-- **Patch coverage** `unresolvedPatchCount` covers the entire profile. `possibleDefs` and the `possiblePatches` in `get_def_details` come from literal `<defName>` values and XPath `defName = "..."` comparisons inside unresolved operations, including nested branches. These hints never count toward `patchedBy`. Dynamic targets can leave no hints. Check the patch source, settings and C# before inferring runtime values.
+- **Patch coverage** `unresolvedPatchCount` covers the entire profile. `possibleDefs` and the `possiblePatches` in `get_def_details` come from literal `<defName>` values and XPath `defName = "..."` comparisons inside unresolved operations, including nested branches.
 - **`search_harmony`** — Reverse lookup of Harmony patches by `targetType`, `targetMethod`, or patching `mod`. Static analysis of decompiled mod assemblies; runtime-resolved targets are marked `dynamic`.
 
 ### C# & Source Navigation
@@ -231,8 +232,8 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 ### RimWorld Pipeline Fidelity
 
 1. **Load-Order Accurate**: Supports topological sorting from `About.xml` rules (`autoOrder: true`) or exact player order (`autoOrder: false`).
-2. **Patch Before Inheritance**: Faithful to RimWorld's `LoadedModManager`, XML `PatchOperation` rules run on the raw unified Def tree before `XmlInheritance` resolves abstract parents and templates. Both stages share one `libxml2-wasm` DOM, with no JSON round-trip in between.
-3. The evaluator reads the same XML snapshot as the full-text index. Each surviving `(defType, defName)` records its source file and confirmed patching mods. `defType` is the XML tag. The runtime `Class` can differ.
+2. **Patch Before Inheritance**: Faithful to RimWorld's `LoadedModManager`, XML `PatchOperation` rules run on the raw unified Def tree before `XmlInheritance` resolves abstract parents and templates.
+3. The evaluator reads the same XML snapshot as the full-text index. Each surviving `(defType, defName)` records its source file and confirmed patching mods.
 
 ---
 
