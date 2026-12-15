@@ -1,6 +1,5 @@
 import type { Database } from 'bun:sqlite'
-import { CSHARP_TYPE_DECLARATION } from '../utils/csharp-type'
-import { maskCsharp } from '../utils/csharp-lexer'
+import { CSHARP_TYPE_NODES, cleanId, unwrapPreproc, withCsharpTree, type Node } from '../utils/csharp-parser'
 import { textResponse } from '../utils/mcp-response'
 import { PathSandbox } from '../utils/path-sandbox'
 import { findCsharpTypes, type CsharpSearchRow } from '../repositories/csharp-repo'
@@ -20,12 +19,30 @@ interface CSharpSymbolResult {
   nextLine?: number
 }
 
-interface ParsedFileCache {
-  allLines: string[]
-  maskedLines: string[]
-}
-
 const MAX_LINES_THRESHOLD = 400
+
+const DIRECT_NAME_MEMBERS = new Set([
+  'delegate_declaration',
+  'method_declaration',
+  'constructor_declaration',
+  'destructor_declaration',
+  'property_declaration',
+  'event_declaration',
+])
+
+const BLOCK_BODY_MEMBERS = new Set([
+  'method_declaration',
+  'constructor_declaration',
+  'destructor_declaration',
+  'operator_declaration',
+  'conversion_operator_declaration',
+])
+
+const ACCESSOR_MEMBERS = new Set([
+  'property_declaration',
+  'indexer_declaration',
+  'event_declaration',
+])
 
 export async function readCsharpSymbolImpl(
   sandbox: PathSandbox,
@@ -33,7 +50,6 @@ export async function readCsharpSymbolImpl(
   memberName?: string,
 ): Promise<CSharpSymbolResult[]> {
   const results: CSharpSymbolResult[] = []
-  const fileCache = new Map<string, ParsedFileCache>()
   const orderedRows = [...rows].sort((a, b) =>
     a.filePath < b.filePath
       ? -1
@@ -42,41 +58,49 @@ export async function readCsharpSymbolImpl(
         : a.startLine - b.startLine,
   )
 
+  const rowsByFile = new Map<string, CsharpSearchRow[]>()
   for (const row of orderedRows) {
-    let cached = fileCache.get(row.filePath)
-    if (!cached) {
-      const content = sandbox.readText(row.filePath)
-      cached = {
-        allLines: content.split(/\r?\n/),
-        maskedLines: maskCsharp(content).split(/\r?\n/),
+    let group = rowsByFile.get(row.filePath)
+    if (!group) {
+      group = []
+      rowsByFile.set(row.filePath, group)
+    }
+    group.push(row)
+  }
+
+  for (const [filePath, fileRows] of rowsByFile) {
+    const content = sandbox.readText(filePath)
+    const allLines = content.split(/\r?\n/)
+
+    withCsharpTree(content, tree => {
+      const typeNodes = collectTypeNodes(tree.rootNode)
+
+      for (const row of fileRows) {
+        const typeNode = findTypeNode(typeNodes, row)
+        if (!typeNode) continue
+
+        const targetNodes = memberName
+          ? extractMemberNodes(typeNode, memberName)
+          : [typeNode]
+
+        for (const targetNode of targetNodes) {
+          const block = sliceNodeBlock(allLines, targetNode)
+          const isTruncated = block.lineCount > MAX_LINES_THRESHOLD
+          const code = memberName
+            ? dedentCode(isTruncated ? block.code.split('\n', MAX_LINES_THRESHOLD).join('\n') : block.code)
+            : isTruncated ? generateSignature(allLines, typeNode) : block.code
+
+          results.push({
+            filePath: row.filePath,
+            startLine: block.startLine,
+            lineCount: block.lineCount,
+            code,
+            isTruncated,
+            nextLine: memberName && isTruncated ? block.startLine + MAX_LINES_THRESHOLD + 1 : undefined,
+          })
+        }
       }
-      fileCache.set(row.filePath, cached)
-    }
-
-    const { allLines, maskedLines } = cached
-    const startColumn = inlineTypeColumn(maskedLines[row.startLine] ?? '', row.typeName)
-    const typeBlock = extractScopedBlock(allLines, maskedLines, row.startLine, startColumn)
-    const blocks = memberName
-      ? extractNamedMethods(
-          allLines,
-          maskedLines,
-          row.startLine,
-          typeBlock.lineCount,
-          startColumn,
-          memberName,
-        )
-      : [typeBlock]
-
-    for (const block of blocks) {
-      const isTruncated = block.lineCount > MAX_LINES_THRESHOLD
-      const code = memberName
-        ? dedentCode(isTruncated ? block.code.split('\n', MAX_LINES_THRESHOLD).join('\n') : block.code)
-        : isTruncated ? generateSignature(block, maskedLines, startColumn) : block.code
-      results.push({
-        filePath: row.filePath, startLine: block.startLine, lineCount: block.lineCount, code, isTruncated,
-        nextLine: memberName && isTruncated ? block.startLine + MAX_LINES_THRESHOLD + 1 : undefined,
-      })
-    }
+    })
   }
 
   return results
@@ -180,537 +204,92 @@ export async function readCsharpSymbol(
   return textResponse(output)
 }
 
-// #region Scoped Block & Member Extraction
+// #region CST Type & Member Extraction
 
-function isInitializerEquals(line: string, idx: number): boolean {
-  const prev = idx > 0 ? line[idx - 1] : ''
-  const next = line[idx + 1] ?? ''
-  return (
-    prev !== '=' &&
-    prev !== '!' &&
-    prev !== '<' &&
-    prev !== '>' &&
-    next !== '=' &&
-    next !== '>'
-  )
-}
-
-function inlineTypeColumn(line: string, typeName: string): number {
-  for (const match of line.matchAll(/\b(?:class|struct|interface|enum|record(?:\s+(?:class|struct))?)\s+(@?[\p{L}_][\p{L}\p{N}_]*)/gu)) {
-    if (match[1]?.replace(/^@/, '') !== typeName) continue
-    const prefix = line.slice(0, match.index)
-    return Math.max(prefix.lastIndexOf('{'), prefix.lastIndexOf('}'), prefix.lastIndexOf(';')) + 1
-  }
-  return 0
-}
-
-function extractScopedBlock(
-  lines: string[],
-  maskedLines: string[],
-  startLine: number,
-  startColumn: number,
-): CodeBlock {
-  const buffer: string[] = []
-  let braceCount = 0
-  let parenCount = 0
-  let bracketCount = 0
-  let inExprOrInit = false
-  let foundBrace = false
-
-  for (let i = startLine; i < lines.length; i++) {
-    const offset = i === startLine ? startColumn : 0
-    buffer.push(lines[i]!.slice(offset))
-    const masked = maskedLines[i]!.slice(offset)
-
-    for (let j = 0; j < masked.length; j++) {
-      const ch = masked[j]!
-      if (ch === '(') parenCount++
-      else if (ch === ')') parenCount = Math.max(0, parenCount - 1)
-      else if (ch === '[') bracketCount++
-      else if (ch === ']') bracketCount = Math.max(0, bracketCount - 1)
-      else if (
-        !foundBrace &&
-        !inExprOrInit &&
-        parenCount === 0 &&
-        bracketCount === 0 &&
-        ch === '=' &&
-        (masked[j + 1] === '>' || isInitializerEquals(masked, j))
-      ) {
-        inExprOrInit = true
-        if (masked[j + 1] === '>') j++
-      } else if (ch === '{') {
-        braceCount++
-        if (!inExprOrInit) foundBrace = true
-      } else if (ch === '}') {
-        braceCount--
-      } else if (
-        ch === ';' &&
-        !foundBrace &&
-        braceCount <= 0 &&
-        parenCount === 0 &&
-        bracketCount === 0
-      ) {
-        return {
-          startLine,
-          code: buffer.join('\n'),
-          lineCount: buffer.length,
-        }
+function collectTypeNodes(container: Node, out: Node[] = []): Node[] {
+  for (const child of unwrapPreproc(container.namedChildren)) {
+    if (CSHARP_TYPE_NODES.has(child.type)) {
+      out.push(child)
+      const body = child.childForFieldName('body')
+      if (body && body.type === 'declaration_list') {
+        collectTypeNodes(body, out)
       }
+    } else if (child.type === 'namespace_declaration') {
+      const body = child.childForFieldName('body')
+      if (body) collectTypeNodes(body, out)
+    } else if (child.type === 'file_scoped_namespace_declaration') {
+      collectTypeNodes(child, out)
     }
+  }
+  return out
+}
 
-    if (foundBrace && braceCount <= 0) {
-      break
+function findTypeNode(typeNodes: readonly Node[], row: CsharpSearchRow): Node | undefined {
+  return typeNodes.find(node => {
+    const nameNode = node.childForFieldName('name')
+    return nameNode !== null && cleanId(nameNode) === row.typeName && nameNode.startPosition.row === row.startLine
+  })
+}
+
+function sliceNodeBlock(allLines: string[], node: Node): CodeBlock {
+  const startRow = node.startPosition.row
+  const endRow = node.endPosition.row
+  const slice = allLines.slice(startRow, endRow + 1)
+
+  if (slice.length > 0) {
+    if (allLines[endRow]!.slice(node.endPosition.column).trim() !== '') {
+      slice[slice.length - 1] = slice[slice.length - 1]!.slice(0, node.endPosition.column)
+    }
+    if (allLines[startRow]!.slice(0, node.startPosition.column).trim() !== '') {
+      slice[0] = slice[0]!.slice(node.startPosition.column)
     }
   }
 
   return {
-    startLine,
-    code: buffer.join('\n'),
-    lineCount: buffer.length,
+    startLine: startRow,
+    lineCount: slice.length,
+    code: slice.join('\n'),
   }
 }
 
-interface LineCursor {
-  line: number
-  col: number
-}
+function extractMemberNodes(typeNode: Node, memberName: string): Node[] {
+  const body = typeNode.childForFieldName('body')
+  if (!body) return []
 
-function extractNamedMethods(
-  lines: string[],
-  maskedLines: string[],
-  typeStartLine: number,
-  typeLineCount: number,
-  typeStartColumn: number,
-  memberName: string,
-): CodeBlock[] {
-  const blocks: CodeBlock[] = []
-  const endLine = Math.min(lines.length, typeStartLine + typeLineCount)
-  const cur: LineCursor = { line: typeStartLine, col: typeStartColumn }
+  const members = unwrapPreproc(body.namedChildren)
+  const matched: Node[] = []
 
-  const peek = (): string | undefined => {
-    while (cur.line < endLine) {
-      const l = maskedLines[cur.line]!
-      if (cur.col < l.length) return l[cur.col]
-      cur.line++
-      cur.col = 0
-    }
-    return undefined
-  }
-
-  const advance = (): void => {
-    if (cur.line >= endLine) return
-    cur.col++
-    if (cur.col >= maskedLines[cur.line]!.length) {
-      cur.line++
-      cur.col = 0
-    }
-  }
-
-  const skipWhitespace = (): void => {
-    while (cur.line < endLine) {
-      const ch = peek()
-      if (ch === ' ' || ch === '\t') advance()
-      else break
-    }
-  }
-
-  const skipBalanced = (openCh: string, closeCh: string): number => {
-    let depth = 0
-    let lastLine = cur.line
-    while (cur.line < endLine) {
-      const ch = peek()
-      if (ch === undefined) break
-      lastLine = cur.line
-      if (ch === openCh) depth++
-      else if (ch === closeCh) {
-        depth--
-        advance()
-        if (depth <= 0) return lastLine
-        continue
-      }
-      advance()
-    }
-    return lastLine
-  }
-
-  const skipToTopLevelSemicolon = (extraFieldNames?: string[]): number => {
-    let brace = 0
-    let paren = 0
-    let bracket = 0
-    let lastLine = cur.line
-    let afterComma = false
-    let commaBuf = ''
-
-    while (cur.line < endLine) {
-      const ch = peek()
-      if (ch === undefined) break
-      lastLine = cur.line
-
-      if (afterComma) {
-        if (
-          brace === 0 &&
-          paren === 0 &&
-          bracket === 0 &&
-          (ch === '=' || ch === ';' || ch === ',')
-        ) {
-          const match = /([A-Za-z_]\w*)$/.exec(commaBuf.trim())
-          if (match) extraFieldNames?.push(match[1]!)
-          commaBuf = ''
-          afterComma = ch === ','
-          if (ch === ';') {
-            advance()
-            return lastLine
-          }
-          advance()
-          continue
-        }
-        commaBuf += ch
-      }
-
-      if (ch === '{') brace++
-      else if (ch === '}') brace = Math.max(0, brace - 1)
-      else if (ch === '(') paren++
-      else if (ch === ')') paren = Math.max(0, paren - 1)
-      else if (ch === '[') bracket++
-      else if (ch === ']') bracket = Math.max(0, bracket - 1)
-      else if (brace === 0 && paren === 0 && bracket === 0) {
-        if (ch === ';') {
-          advance()
-          return lastLine
-        }
-        if (ch === ',' && extraFieldNames) {
-          afterComma = true
-          commaBuf = ''
-        }
-      }
-      advance()
-    }
-    return lastLine
-  }
-
-  // Advance past the enclosing type's header to its opening '{'
-  let typeHeader = ''
-  let paren = 0
-  let bracket = 0
-  let openedType = false
-
-  while (cur.line < endLine) {
-    const ch = peek()
-    if (ch === undefined) break
-    if (ch === '(') paren++
-    else if (ch === ')') paren = Math.max(0, paren - 1)
-    else if (ch === '[') bracket++
-    else if (ch === ']') bracket = Math.max(0, bracket - 1)
-    else if (paren === 0 && bracket === 0) {
-      if (ch === '{') {
-        advance()
-        openedType = true
-        break
-      }
-      if (ch === ';') return []
-    }
-    typeHeader += ch
-    advance()
-  }
-
-  if (!openedType) return []
-
-  if (/\benum\b/.test(typeHeader)) {
-    return extractEnumMember(lines, maskedLines, cur, endLine, memberName)
-  }
-
-  // Walk members at depth === 1 inside the type body
-  while (cur.line < endLine) {
-    skipWhitespace()
-    const first = peek()
-    if (first === undefined || first === '}') break
-    if (first === ';') {
-      advance()
-      continue
-    }
-
-    const memberStartLine = cur.line
-
-    // Consume leading [Attribute] sections adorning this member
-    while (peek() === '[') {
-      skipBalanced('[', ']')
-      skipWhitespace()
-    }
-
-    const afterAttr = peek()
-    if (afterAttr === undefined || afterAttr === '}') break
-
-    // Read member declaration header up to '{', '=>', initializer '=', or ';'
-    const headerLines: string[] = []
-    let headerLineTracker = -1
-    let hParen = 0
-    let hBracket = 0
-    let stopKind: 'brace' | 'arrow' | 'eq' | 'semi' | 'eof' = 'eof'
-
-    while (cur.line < endLine) {
-      const ch = peek()
-      if (ch === undefined) break
-      const lineStr = maskedLines[cur.line]!
-
-      if (hParen === 0 && hBracket === 0) {
-        if (ch === '{') {
-          stopKind = 'brace'
-          break
-        }
-        if (ch === ';') {
-          stopKind = 'semi'
-          break
-        }
-        if (ch === '=' && lineStr[cur.col + 1] === '>') {
-          stopKind = 'arrow'
-          break
-        }
-        if (ch === '=' && isInitializerEquals(lineStr, cur.col)) {
-          stopKind = 'eq'
-          break
-        }
-      }
-
-      if (ch === '(') hParen++
-      else if (ch === ')') hParen = Math.max(0, hParen - 1)
-      else if (ch === '[') hBracket++
-      else if (ch === ']') hBracket = Math.max(0, hBracket - 1)
-
-      if (headerLineTracker !== -1 && cur.line !== headerLineTracker) {
-        headerLines.push(' ')
-      }
-      headerLineTracker = cur.line
-      headerLines.push(ch)
-      advance()
-    }
-
-    const headerText = headerLines.join('')
-    const extraFieldNames: string[] = []
-    let memberEndLine = cur.line
-
-    if (stopKind === 'brace') {
-      memberEndLine = skipBalanced('{', '}')
-      const saved: LineCursor = { line: cur.line, col: cur.col }
-      skipWhitespace()
-      if (
-        cur.line < endLine &&
-        peek() === '=' &&
-        isInitializerEquals(maskedLines[cur.line]!, cur.col)
-      ) {
-        advance()
-        memberEndLine = skipToTopLevelSemicolon()
-      } else {
-        cur.line = saved.line
-        cur.col = saved.col
-      }
-    } else if (stopKind === 'arrow') {
-      advance()
-      advance()
-      memberEndLine = skipToTopLevelSemicolon()
-    } else if (stopKind === 'eq') {
-      advance()
-      memberEndLine = skipToTopLevelSemicolon(extraFieldNames)
-    } else if (stopKind === 'semi') {
-      memberEndLine = cur.line
-      advance()
-    } else {
-      break
-    }
-
-    const declaredNames = extractDeclaredMemberNames(headerText)
-    for (const extra of extraFieldNames) declaredNames.push(extra)
-
-    if (declaredNames.includes(memberName)) {
-      const slice = lines.slice(memberStartLine, memberEndLine + 1)
-      blocks.push({
-        startLine: memberStartLine,
-        lineCount: slice.length,
-        code: slice.join('\n'),
-      })
-    }
-  }
-
-  return blocks
-}
-
-function extractEnumMember(
-  lines: string[],
-  maskedLines: string[],
-  cur: LineCursor,
-  endLine: number,
-  memberName: string,
-): CodeBlock[] {
-  const blocks: CodeBlock[] = []
-
-  while (cur.line < endLine) {
-    while (cur.line < endLine) {
-      const l = maskedLines[cur.line]!
-      if (cur.col >= l.length) {
-        cur.line++
-        cur.col = 0
-        continue
-      }
-      const ch = l[cur.col]!
-      if (ch === ' ' || ch === '\t' || ch === ',') cur.col++
-      else break
-    }
-    if (cur.line >= endLine || maskedLines[cur.line]![cur.col] === '}') break
-
-    const itemStart = cur.line
-    let bracket = 0
-    while (cur.line < endLine && maskedLines[cur.line]![cur.col] === '[') {
-      for (; cur.line < endLine; ) {
-        const l = maskedLines[cur.line]!
-        if (cur.col >= l.length) {
-          cur.line++
-          cur.col = 0
-          continue
-        }
-        if (l[cur.col] === '[') bracket++
-        else if (l[cur.col] === ']') {
-          bracket--
-          cur.col++
-          if (bracket <= 0) break
-          continue
-        }
-        cur.col++
-      }
-      while (cur.line < endLine) {
-        const l = maskedLines[cur.line]!
-        if (cur.col >= l.length) {
-          cur.line++
-          cur.col = 0
-        } else if (l[cur.col] === ' ' || l[cur.col] === '\t') {
-          cur.col++
-        } else {
-          break
-        }
+  if (typeNode.type === 'enum_declaration') {
+    for (const m of members) {
+      if (m.type === 'enum_member_declaration' && cleanId(m.childForFieldName('name')) === memberName) {
+        matched.push(m)
       }
     }
+    return matched
+  }
 
-    let head = ''
-    let itemEnd = cur.line
-    let paren = 0
-    while (cur.line < endLine) {
-      const l = maskedLines[cur.line]!
-      if (cur.col >= l.length) {
-        cur.line++
-        cur.col = 0
-        continue
+  for (const m of members) {
+    if (CSHARP_TYPE_NODES.has(m.type) || DIRECT_NAME_MEMBERS.has(m.type)) {
+      if (cleanId(m.childForFieldName('name')) === memberName) {
+        matched.push(m)
       }
-      const ch = l[cur.col]!
-      if (paren === 0 && (ch === ',' || ch === '}')) break
-      itemEnd = cur.line
-      if (ch === '(') paren++
-      else if (ch === ')') paren = Math.max(0, paren - 1)
-      head += ch
-      cur.col++
-    }
-
-    const namePart = head.split('=')[0]!.trim()
-    if (namePart === memberName) {
-      const slice = lines.slice(itemStart, itemEnd + 1)
-      blocks.push({
-        startLine: itemStart,
-        lineCount: slice.length,
-        code: slice.join('\n'),
-      })
-    }
-
-    if (cur.line < endLine && maskedLines[cur.line]?.[cur.col] === ',') {
-      cur.col++
-    } else {
-      break
-    }
-  }
-
-  return blocks
-}
-
-function extractDeclaredMemberNames(headerText: string): string[] {
-  const trimmed = headerText.trim()
-  if (!trimmed) return []
-
-  // 1. Nested type
-  if (!/\bdelegate\b/.test(trimmed)) {
-    const nestedType = CSHARP_TYPE_DECLARATION.exec(trimmed)
-    if (nestedType?.[1]) return [nestedType[1]]
-  }
-
-  // 2. Operator / conversion operator
-  if (/\boperator\b/.test(trimmed)) {
-    return ['operator']
-  }
-
-  // 3. Indexer: `Type this[int i]`
-  if (/\bthis\s*\[/.test(trimmed)) {
-    return ['this', 'Item']
-  }
-
-  // 4. Method / constructor / destructor / delegate (has parameter list '('; skip leading tuple return types)
-  let parenDepth = 0
-  let angleDepth = 0
-  for (let i = 0; i < trimmed.length; i++) {
-    const ch = trimmed[i]!
-    if (ch === '<') angleDepth++
-    else if (ch === '>') angleDepth = Math.max(0, angleDepth - 1)
-    else if (ch === '(') {
-      if (parenDepth === 0 && angleDepth === 0) {
-        const name = parameterListName(trimmed.slice(0, i).trimEnd())
-        if (name !== undefined) return [name]
+    } else if (m.type === 'field_declaration' || m.type === 'event_field_declaration') {
+      const varDecl = m.namedChildren.find(c => c.type === 'variable_declaration')
+      if (varDecl?.namedChildren.some(d => d.type === 'variable_declarator' && cleanId(d.childForFieldName('name')) === memberName)) {
+        matched.push(m)
       }
-      parenDepth++
-    } else if (ch === ')') {
-      parenDepth = Math.max(0, parenDepth - 1)
-    }
-  }
-
-  // 5. Property / event / field (possibly comma-separated declarators `int a, b;`)
-  const names: string[] = []
-  let angle = 0
-  let bracket = 0
-  let segStart = 0
-
-  for (let i = 0; i <= trimmed.length; i++) {
-    const ch = trimmed[i]
-    if (ch === '<') angle++
-    else if (ch === '>') angle = Math.max(0, angle - 1)
-    else if (ch === '[') bracket++
-    else if (ch === ']') bracket = Math.max(0, bracket - 1)
-    else if ((ch === ',' && angle === 0 && bracket === 0) || i === trimmed.length) {
-      let piece = trimmed.slice(segStart, i).trimEnd()
-      // Strip fixed-size buffer brackets `fixed byte buf[16]`
-      if (piece.endsWith(']')) {
-        const openB = piece.lastIndexOf('[')
-        if (openB > 0) piece = piece.slice(0, openB).trimEnd()
+    } else if (m.type === 'indexer_declaration') {
+      if (memberName === 'this' || memberName === 'Item') {
+        matched.push(m)
       }
-      const match = /([A-Za-z_]\w*)$/.exec(piece)
-      if (match) names.push(match[1]!)
-      segStart = i + 1
-    }
-  }
-
-  return names
-}
-
-function parameterListName(before: string): string | undefined {
-  if (before.endsWith('>')) {
-    let depth = 0
-    for (let i = before.length - 1; i >= 0; i--) {
-      if (before[i] === '>') depth++
-      else if (before[i] === '<' && --depth === 0) {
-        before = before.slice(0, i).trimEnd()
-        break
+    } else if (m.type === 'operator_declaration' || m.type === 'conversion_operator_declaration') {
+      if (memberName === 'operator') {
+        matched.push(m)
       }
     }
   }
-  const match = /(@?[A-Za-z_]\w*)$/.exec(before)
-  if (!match) return undefined
-  const name = match[1]!
-  if (/^(?:public|protected|internal|private|static|unsafe|async|extern|volatile|required|partial|readonly|ref|scoped|abstract|sealed|virtual|override|new|delegate|event|const|fixed|void|where|base|this)$/.test(name)) {
-    return undefined
-  }
-  return name.replace(/^@/, '')
+
+  return matched
 }
 
 // #endregion
@@ -762,41 +341,110 @@ function dedentCode(code: string): string {
     .join('\n')
 }
 
-function countBraceDelta(maskedLine: string): number {
-  let delta = 0
-
-  for (const char of maskedLine) {
-    if (char === '{') delta += 1
-    if (char === '}') delta -= 1
+function collectOutermostInitializers(node: Node, out: Node[]): void {
+  if (node.type === 'initializer_expression') {
+    if (node.startPosition.row < node.endPosition.row) {
+      out.push(node)
+    }
+    return
   }
-
-  return delta
+  for (const child of node.namedChildren) {
+    collectOutermostInitializers(child, out)
+  }
 }
 
-function generateSignature(block: CodeBlock, maskedLines: string[], startColumn: number): string {
-  const lines = block.code.split('\n')
-  const output: string[] = []
-  let depth = 0
-  let hiddenStart = -1
+function collectCollapsibleBlocks(typeNode: Node): Node[] {
+  const body = typeNode.childForFieldName('body')
+  if (!body) return []
 
-  for (const [i, line] of lines.entries()) {
-    const index = block.startLine + i
-    const delta = countBraceDelta(maskedLines[index]!.slice(i === 0 ? startColumn : 0))
-    if (depth <= 1) {
-      output.push(line)
-      if (depth === 1 && depth + delta > 1) hiddenStart = index + 2
-    } else if (depth + delta <= 1) {
-      const indent = line.match(/^\s*/)![0]
-      if (hiddenStart !== -1 && hiddenStart <= index) {
-        output.push(`${indent}    // ... implementation hidden (lines ${hiddenStart}-${index}) ...`)
+  const blocks: Node[] = []
+  for (const m of unwrapPreproc(body.namedChildren)) {
+    if (CSHARP_TYPE_NODES.has(m.type)) {
+      const nestedBody = m.childForFieldName('body')
+      if (nestedBody && nestedBody.startPosition.row < nestedBody.endPosition.row) {
+        blocks.push(nestedBody)
       }
-      output.push(`${indent}}`)
-      hiddenStart = -1
+    } else if (BLOCK_BODY_MEMBERS.has(m.type)) {
+      const mBody = m.childForFieldName('body')
+      if (mBody && mBody.type === 'block' && mBody.startPosition.row < mBody.endPosition.row) {
+        blocks.push(mBody)
+      }
+    } else if (ACCESSOR_MEMBERS.has(m.type)) {
+      const accessors = m.childForFieldName('accessors')
+      if (accessors && accessors.type === 'accessor_list' && accessors.startPosition.row < accessors.endPosition.row) {
+        blocks.push(accessors)
+      }
+      if (m.type === 'property_declaration') {
+        const value = m.childForFieldName('value')
+        if (value) collectOutermostInitializers(value, blocks)
+      }
+    } else if (m.type === 'field_declaration' || m.type === 'event_field_declaration') {
+      const varDecl = m.namedChildren.find(c => c.type === 'variable_declaration')
+      if (varDecl) {
+        for (const d of varDecl.namedChildren) {
+          if (d.type === 'variable_declarator') {
+            collectOutermostInitializers(d, blocks)
+          }
+        }
+      }
     }
-    depth += delta
+  }
+
+  blocks.sort((a, b) => a.startPosition.row - b.startPosition.row || a.startPosition.column - b.startPosition.column)
+  return blocks
+}
+
+function generateSignature(allLines: string[], typeNode: Node): string {
+  if (typeNode.type === 'enum_declaration') {
+    return sliceNodeBlock(allLines, typeNode).code
+  }
+
+  const collapsible = collectCollapsibleBlocks(typeNode)
+  const startRow = typeNode.startPosition.row
+  const endRow = typeNode.endPosition.row
+  const trimStart = allLines[startRow]!.slice(0, typeNode.startPosition.column).trim() !== ''
+  const trimEnd = allLines[endRow]!.slice(typeNode.endPosition.column).trim() !== ''
+  const output: string[] = []
+
+  let row = startRow
+  let bi = 0
+
+  while (row <= endRow) {
+    while (bi < collapsible.length && collapsible[bi]!.startPosition.row < row) {
+      bi++
+    }
+    const b = collapsible[bi]
+    if (b && b.startPosition.row === row) {
+      const startLine = allLines[row]!
+      output.push(row === startRow && trimStart ? startLine.slice(typeNode.startPosition.column) : startLine)
+
+      const hiddenStart = b.startPosition.row + 2
+      const hiddenEnd = b.endPosition.row
+      const endLineText = allLines[hiddenEnd]!
+      const indent = endLineText.match(/^\s*/)![0]
+      if (hiddenStart <= hiddenEnd) {
+        output.push(`${indent}    // ... implementation hidden (lines ${hiddenStart}-${hiddenEnd}) ...`)
+      }
+
+      const suffix = hiddenEnd === endRow && trimEnd
+        ? endLineText.slice(b.endPosition.column, typeNode.endPosition.column)
+        : endLineText.slice(b.endPosition.column)
+      output.push(`${indent}}${suffix}`)
+
+      row = hiddenEnd + 1
+      bi++
+      continue
+    }
+
+    let line = allLines[row]!
+    if (row === startRow && trimStart) {
+      line = line.slice(typeNode.startPosition.column)
+    } else if (row === endRow && trimEnd) {
+      line = line.slice(0, typeNode.endPosition.column)
+    }
+    output.push(line)
+    row++
   }
 
   return output.join('\n')
 }
-
-// #endregion

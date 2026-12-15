@@ -1,7 +1,6 @@
-import { tokenizeCsharp, type Token } from './csharp-lexer'
+import { CSHARP_TYPE_NODES, cleanId, unwrapPreproc, type Node } from './csharp-parser'
 
-// Static Harmony-patch extraction from C# source text (mod Source/ and
-// decompiled assemblies) using a comment- & string-aware C# lexical scanner.
+// Static Harmony-patch extraction from C# CST (mod Source/ and decompiled assemblies).
 //
 // Extracted patterns:
 //  1. Attribute patches: [HarmonyPatch(...)] / [HarmonyLib.HarmonyPatch(...)]
@@ -49,230 +48,241 @@ interface FileScanState {
   patchAllSeen: boolean
 }
 
-const TYPE_KEYWORDS = new Set(['class', 'struct', 'interface', 'enum', 'record'])
+const PATCH_PARAMETERS = ['original', 'prefix', 'postfix', 'transpiler', 'finalizer'] as const
 
 function blankFlags(): PatchFlags {
   return { prefix: false, postfix: false, transpiler: false, finalizer: false }
 }
 
-function blankRecord(): HarmonyPatchRecord {
-  return {
-    patchClass: null,
-    targetType: null,
-    targetMethod: null,
-    prefix: false,
-    postfix: false,
-    transpiler: false,
-    finalizer: false,
-  }
-}
-
-export function extractHarmonyPatches(content: string): HarmonyPatchRecord[] {
-  const tokens = tokenizeCsharp(content)
+export function extractHarmonyPatches(root: Node): HarmonyPatchRecord[] {
   const records: HarmonyPatchRecord[] = []
-  const state: FileScanState = {
-    patchAllSeen: false,
-  }
-  scanNamespaceOrFile(tokens, 0, tokens.length, records, state)
+  const state: FileScanState = { patchAllSeen: false }
+  walkContainer(root, records, state)
   return records
 }
 
-// #region Token Navigation Helpers
+// #region Structural Declaration Walk
 
-function findMatchingToken(
-  tokens: Token[],
-  openIdx: number,
-  end: number,
-  openChar: string,
-  closeChar: string,
-): number {
-  let depth = 0
-  for (let i = openIdx; i < end; i++) {
-    const val = tokens[i]!.value
-    if (val === openChar) depth++
-    else if (val === closeChar) {
-      depth--
-      if (depth === 0) return i
+function walkContainer(
+  container: Node,
+  records: HarmonyPatchRecord[],
+  state: FileScanState,
+): void {
+  for (const node of unwrapPreproc(container.namedChildren)) {
+    if (node.type === 'namespace_declaration') {
+      const body = node.childForFieldName('body')
+      if (body) walkContainer(body, records, state)
+    } else if (CSHARP_TYPE_NODES.has(node.type)) {
+      if (node.type !== 'enum_declaration') {
+        walkTypeDeclaration(node, records, state)
+      }
+    } else if (node.type === 'global_statement') {
+      scanExecutableBody(node, null, new Map(), records, state)
     }
   }
-  return end - 1
 }
 
-function splitTopLevelCommas(
-  tokens: Token[],
-  start: number,
-  end: number,
-): Token[][] {
-  const parts: Token[][] = []
-  let paren = 0
-  let bracket = 0
-  let brace = 0
-  let segStart = start
+function walkTypeDeclaration(
+  typeNode: Node,
+  records: HarmonyPatchRecord[],
+  state: FileScanState,
+): void {
+  const className = cleanId(typeNode.childForFieldName('name'))
+  if (!className) return
 
-  for (let i = start; i < end; i++) {
-    const val = tokens[i]!.value
-    if (val === '(') paren++
-    else if (val === ')') paren = Math.max(0, paren - 1)
-    else if (val === '[') bracket++
-    else if (val === ']') bracket = Math.max(0, bracket - 1)
-    else if (val === '{') brace++
-    else if (val === '}') brace = Math.max(0, brace - 1)
-    else if (val === ',' && paren === 0 && bracket === 0 && brace === 0) {
-      if (i > segStart) parts.push(tokens.slice(segStart, i))
-      segStart = i + 1
+  const classSpecs = collectAttributes(typeNode).harmonyPatches
+  const classLevelFlags = blankFlags()
+  const methodRecords: HarmonyPatchRecord[] = []
+  const classVarTargets = new Map<string, ManualTarget[]>()
+
+  const bodyMembers = typeNode.childForFieldName('body')?.namedChildren ?? []
+  for (const member of unwrapPreproc(bodyMembers)) {
+    if (CSHARP_TYPE_NODES.has(member.type)) {
+      if (member.type !== 'enum_declaration') {
+        walkTypeDeclaration(member, records, state)
+      }
+      continue
+    }
+
+    if (member.type === 'method_declaration' || member.type === 'constructor_declaration') {
+      const memberAttrs = collectAttributes(member)
+      const methodName = cleanId(member.childForFieldName('name'))
+      const flags: PatchFlags = {
+        prefix: memberAttrs.flags.prefix || methodName === 'Prefix',
+        postfix: memberAttrs.flags.postfix || methodName === 'Postfix',
+        transpiler: memberAttrs.flags.transpiler || methodName === 'Transpiler',
+        finalizer: memberAttrs.flags.finalizer || methodName === 'Finalizer',
+      }
+
+      if (memberAttrs.harmonyPatches.length > 0) {
+        const resolved = mergePatchSpecs(classSpecs, memberAttrs.harmonyPatches)
+        upsertPatchRecord(
+          methodRecords,
+          className,
+          resolved.targetType,
+          resolved.targetMethod,
+          flags,
+        )
+      } else {
+        classLevelFlags.prefix ||= flags.prefix
+        classLevelFlags.postfix ||= flags.postfix
+        classLevelFlags.transpiler ||= flags.transpiler
+        classLevelFlags.finalizer ||= flags.finalizer
+      }
+
+      const body = member.childForFieldName('body')
+      if (body) scanExecutableBody(body, className, classVarTargets, records, state)
+      continue
+    }
+
+    if (
+      member.type === 'destructor_declaration' ||
+      member.type === 'operator_declaration' ||
+      member.type === 'conversion_operator_declaration'
+    ) {
+      const body = member.childForFieldName('body')
+      if (body) scanExecutableBody(body, className, classVarTargets, records, state)
+      continue
+    }
+
+    if (member.type === 'field_declaration') {
+      for (const child of member.namedChildren) {
+        if (child.type !== 'variable_declaration') continue
+        for (const decl of child.namedChildren) {
+          if (decl.type !== 'variable_declarator') continue
+          const varName = cleanId(decl.childForFieldName('name'))
+          const initExpr = getDeclaratorInitializer(decl)
+          if (!varName || !initExpr) continue
+          const targets = extractManualTargets(initExpr)
+          if (targets.length > 0) classVarTargets.set(varName, targets)
+        }
+      }
+      continue
+    }
+
+    if (
+      member.type === 'property_declaration' ||
+      member.type === 'indexer_declaration' ||
+      member.type === 'event_declaration'
+    ) {
+      const value = member.childForFieldName('value')
+      if (member.type === 'property_declaration' && value) {
+        const propName = cleanId(member.childForFieldName('name'))
+        const expr = value.type === 'arrow_expression_clause' ? value.firstNamedChild : value
+        if (propName && expr) {
+          const targets = extractManualTargets(expr)
+          if (targets.length > 0) classVarTargets.set(propName, targets)
+        }
+      }
+      const accessors = member.childForFieldName('accessors')
+      if (accessors) {
+        scanExecutableBody(accessors, className, classVarTargets, records, state)
+      }
+      if (value?.type === 'arrow_expression_clause') {
+        scanExecutableBody(value, className, classVarTargets, records, state)
+      }
     }
   }
 
-  if (end > segStart) parts.push(tokens.slice(segStart, end))
-  return parts
-}
+  if (classSpecs.length > 0) {
+    const hasClassFlags =
+      classLevelFlags.prefix ||
+      classLevelFlags.postfix ||
+      classLevelFlags.transpiler ||
+      classLevelFlags.finalizer
 
-function scanToTopLevelSemicolon(
-  tokens: Token[],
-  start: number,
-  end: number,
-): number {
-  let paren = 0
-  let bracket = 0
-  let brace = 0
-  for (let i = start; i < end; i++) {
-    const val = tokens[i]!.value
-    if (val === '(') paren++
-    else if (val === ')') paren = Math.max(0, paren - 1)
-    else if (val === '[') bracket++
-    else if (val === ']') bracket = Math.max(0, bracket - 1)
-    else if (val === '{') brace++
-    else if (val === '}') brace = Math.max(0, brace - 1)
-    else if (val === ';' && paren === 0 && bracket === 0 && brace === 0) {
-      return i
+    if (methodRecords.length === 0 || hasClassFlags) {
+      const resolved = mergePatchSpecs(classSpecs)
+      records.push({
+        patchClass: className,
+        targetType: resolved.targetType,
+        targetMethod: resolved.targetMethod,
+        ...classLevelFlags,
+      })
     }
   }
-  return end - 1
+
+  for (const rec of methodRecords) {
+    records.push(rec)
+  }
 }
 
 // #endregion
 
 // #region Attribute & Argument Parsing
 
-function collectAttributes(
-  tokens: Token[],
-  start: number,
-  end: number,
-): { nextIdx: number; attrs: CollectedAttributes } {
-  const attrs: CollectedAttributes = {
-    harmonyPatches: [],
-    flags: blankFlags(),
-  }
-  let idx = start
+function collectAttributes(declNode: Node): CollectedAttributes {
+  const out: CollectedAttributes = { harmonyPatches: [], flags: blankFlags() }
+  const rawAttrLists = declNode.namedChildren.filter(
+    (c) => c.type === 'attribute_list' || c.type === 'preproc_if_in_attribute_list',
+  )
 
-  while (idx < end && tokens[idx]!.value === '[') {
-    const closeIdx = findMatchingToken(tokens, idx, end, '[', ']')
-    parseAttributeSection(tokens, idx + 1, closeIdx, attrs)
-    idx = closeIdx + 1
-  }
-
-  return { nextIdx: idx, attrs }
-}
-
-function parseAttributeSection(
-  tokens: Token[],
-  start: number,
-  end: number,
-  out: CollectedAttributes,
-): void {
-  let innerStart = start
-
-  // Check attribute target specifier: [assembly: ...], [method: ...], etc.
-  // Note: [global::HarmonyLib.HarmonyPatch] uses '::', not ':'.
-  if (
-    innerStart + 1 < end &&
-    tokens[innerStart]!.kind === 'id' &&
-    tokens[innerStart + 1]!.value === ':'
-  ) {
-    const target = tokens[innerStart]!.value
-    if (target !== 'type' && target !== 'method') return
-    innerStart += 2
-  }
-
-  const items = splitTopLevelCommas(tokens, innerStart, end)
-  for (const item of items) {
-    let k = 0
-    if (item[0]?.kind === 'id' && item[0].value === 'global' && item[1]?.value === '::') {
-      k = 2
+  for (const attrList of unwrapPreproc(rawAttrLists)) {
+    if (attrList.type !== 'attribute_list') continue
+    const targetSpec = attrList.namedChildren.find((c) => c.type === 'attribute_target_specifier')
+    if (targetSpec) {
+      const target = targetSpec.text.replace(/[:\s]/g, '')
+      if (target !== 'type' && target !== 'method') continue
     }
 
-    let lastId: string | null = null
-    while (k < item.length && item[k]!.kind === 'id') {
-      lastId = item[k]!.value
-      k++
-      if (item[k]?.value === '.') k++
-      else break
-    }
-    if (!lastId) continue
+    for (const attr of attrList.namedChildren) {
+      if (attr.type !== 'attribute') continue
+      const lastId = rightmostIdentifier(attr.childForFieldName('name'))
+      if (!lastId) continue
 
-    const shortName =
-      lastId.length > 9 && lastId.endsWith('Attribute')
-        ? lastId.slice(0, -9)
-        : lastId
+      const shortName =
+        lastId.length > 9 && lastId.endsWith('Attribute') ? lastId.slice(0, -9) : lastId
 
-    switch (shortName) {
-      case 'HarmonyPrefix':
-        out.flags.prefix = true
-        break
-      case 'HarmonyPostfix':
-        out.flags.postfix = true
-        break
-      case 'HarmonyTranspiler':
-        out.flags.transpiler = true
-        break
-      case 'HarmonyFinalizer':
-        out.flags.finalizer = true
-        break
-      case 'HarmonyPatch': {
-        if (item[k]?.value === '(') {
-          const closeParen = findMatchingToken(item, k, item.length, '(', ')')
-          out.harmonyPatches.push(parseHarmonyPatchArgs(item, k + 1, closeParen))
-        } else {
-          out.harmonyPatches.push({})
+      switch (shortName) {
+        case 'HarmonyPrefix':
+          out.flags.prefix = true
+          break
+        case 'HarmonyPostfix':
+          out.flags.postfix = true
+          break
+        case 'HarmonyTranspiler':
+          out.flags.transpiler = true
+          break
+        case 'HarmonyFinalizer':
+          out.flags.finalizer = true
+          break
+        case 'HarmonyPatch': {
+          const argList = attr.namedChildren.find((c) => c.type === 'attribute_argument_list')
+          out.harmonyPatches.push(argList ? parseHarmonyPatchArgs(argList) : {})
+          break
         }
-        break
       }
     }
   }
+
+  return out
 }
 
-function parseHarmonyPatchArgs(
-  tokens: Token[],
-  start: number,
-  end: number,
-): HarmonyPatchSpec {
-  const args = splitTopLevelCommas(tokens, start, end)
+function parseHarmonyPatchArgs(argList: Node): HarmonyPatchSpec {
   const spec: HarmonyPatchSpec = {}
-  const positional: Token[][] = []
+  const positional: Node[] = []
 
-  for (const arg of args) {
-    if (
-      arg.length >= 3 &&
-      arg[0]!.kind === 'id' &&
-      (arg[1]!.value === ':' || arg[1]!.value === '=')
-    ) {
-      const name = arg[0]!.value
-      const rhs = arg.slice(2)
+  for (const arg of argList.namedChildren) {
+    if (arg.type !== 'attribute_argument') continue
+    const { name, expr } = argumentParts(arg)
+    if (!expr) continue
+
+    if (name) {
       if (name === 'declaringType') {
-        const t = extractTypeof(rhs)
+        const t = extractTypeof(expr)
         if (t) spec.targetType = t
       } else if (name === 'typeName') {
-        const s = extractStringOrNameof(rhs)
+        const s = extractStringOrNameof(expr)
         if (s !== null) spec.targetType = s
       } else if (name === 'methodName') {
-        const s = extractStringOrNameof(rhs)
+        const s = extractStringOrNameof(expr)
         if (s !== null) spec.methodName = s
       } else if (name === 'methodType') {
-        const mt = extractMethodType(rhs)
+        const mt = extractMethodType(expr)
         if (mt) spec.methodType = mt
       }
     } else {
-      positional.push(arg)
+      positional.push(expr)
     }
   }
 
@@ -302,13 +312,11 @@ function parseHarmonyPatchArgs(
     const arg1 = positional[1]
     const str1 = arg1 ? extractStringOrNameof(arg1) : null
     if (str1 !== null) {
-      // [HarmonyPatch("TypeName", "MethodName", ...)]
       spec.targetType = str0
       spec.methodName = str1
       const mt2 = positional[2] ? extractMethodType(positional[2]) : null
       if (mt2) spec.methodType = mt2
     } else {
-      // [HarmonyPatch("MethodName", ...)]
       spec.methodName = str0
       const mt1 = arg1 ? extractMethodType(arg1) : null
       if (mt1) spec.methodType = mt1
@@ -317,96 +325,9 @@ function parseHarmonyPatchArgs(
   }
 
   const mt0 = extractMethodType(arg0)
-  if (mt0) {
-    spec.methodType = mt0
-  }
+  if (mt0) spec.methodType = mt0
 
   return spec
-}
-
-function extractTypeof(tokens: Token[]): string | null {
-  if (
-    tokens[0]?.kind !== 'id' ||
-    tokens[0].value !== 'typeof' ||
-    tokens[1]?.value !== '('
-  ) {
-    return null
-  }
-  const closeIdx = findMatchingToken(tokens, 1, tokens.length, '(', ')')
-  let k = 2
-  if (
-    tokens[k]?.kind === 'id' &&
-    tokens[k]!.value === 'global' &&
-    tokens[k + 1]?.value === '::'
-  ) {
-    k += 2
-  }
-
-  const parts: string[] = []
-  let angleDepth = 0
-  let bracketDepth = 0
-
-  for (; k < closeIdx; k++) {
-    const tok = tokens[k]!
-    if (tok.value === '<') angleDepth++
-    else if (tok.value === '>') angleDepth = Math.max(0, angleDepth - 1)
-    else if (tok.value === '[') bracketDepth++
-    else if (tok.value === ']') bracketDepth = Math.max(0, bracketDepth - 1)
-    else if (angleDepth === 0 && bracketDepth === 0) {
-      if (tok.kind === 'id' || tok.value === '.') {
-        parts.push(tok.value)
-      }
-    }
-  }
-
-  const result = parts.join('')
-  return result.length > 0 ? result : null
-}
-
-function extractStringOrNameof(tokens: Token[]): string | null {
-  if (tokens.length === 0) return null
-
-  if (tokens[0]!.kind === 'str') {
-    let combined = tokens[0]!.value
-    for (let i = 1; i < tokens.length; i += 2) {
-      if (tokens[i]?.value !== '+' || tokens[i + 1]?.kind !== 'str') return null
-      combined += tokens[i + 1]!.value
-    }
-    return combined
-  }
-
-  if (
-    tokens[0]!.kind === 'id' &&
-    tokens[0]!.value === 'nameof' &&
-    tokens[1]?.value === '('
-  ) {
-    const closeIdx = findMatchingToken(tokens, 1, tokens.length, '(', ')')
-    let lastId: string | null = null
-    let angleDepth = 0
-    for (let i = 2; i < closeIdx; i++) {
-      const tok = tokens[i]!
-      if (tok.value === '<') angleDepth++
-      else if (tok.value === '>') angleDepth = Math.max(0, angleDepth - 1)
-      else if (angleDepth === 0 && tok.kind === 'id') lastId = tok.value
-    }
-    return lastId
-  }
-
-  return null
-}
-
-function extractMethodType(tokens: Token[]): string | null {
-  for (let i = 0; i + 2 < tokens.length; i++) {
-    if (
-      tokens[i]!.kind === 'id' &&
-      tokens[i]!.value === 'MethodType' &&
-      tokens[i + 1]!.value === '.' &&
-      tokens[i + 2]!.kind === 'id'
-    ) {
-      return tokens[i + 2]!.value
-    }
-  }
-  return null
 }
 
 function mergePatchSpecs(
@@ -438,9 +359,9 @@ function mergePatchSpecs(
 
   let targetMethod = methodName
   if (methodType === 'Getter' && targetMethod) {
-    if (!targetMethod.startsWith('get_')) targetMethod = `get_${targetMethod}`
+    targetMethod = prefixAccessor(targetMethod, 'get_')
   } else if (methodType === 'Setter' && targetMethod) {
-    if (!targetMethod.startsWith('set_')) targetMethod = `set_${targetMethod}`
+    targetMethod = prefixAccessor(targetMethod, 'set_')
   } else if (methodType === 'Constructor' && !targetMethod) {
     targetMethod = '.ctor'
   } else if (methodType === 'StaticConstructor' && !targetMethod) {
@@ -455,462 +376,169 @@ function mergePatchSpecs(
 
 // #endregion
 
-// #region Structural Declaration Walk
+// #region Expression Extractors
 
-function findTypeHeader(
-  tokens: Token[],
-  start: number,
-  end: number,
-): { kind: string; name: string } | null {
-  for (let i = start; i < end; i++) {
-    const tok = tokens[i]!
-    if (tok.kind === 'id' && tok.value === 'delegate') return null
-    if (
-      tok.kind === 'id' &&
-      TYPE_KEYWORDS.has(tok.value) &&
-      tokens[i - 1]?.value !== ':'
-    ) {
-      let kind = tok.value
-      let nameIdx = i + 1
-      if (
-        kind === 'record' &&
-        tokens[nameIdx]?.kind === 'id' &&
-        (tokens[nameIdx]!.value === 'class' || tokens[nameIdx]!.value === 'struct')
-      ) {
-        nameIdx++
-      }
-      if (nameIdx < end && tokens[nameIdx]!.kind === 'id') {
-        return { kind, name: tokens[nameIdx]!.value }
-      }
-    }
+function unwrapParens(node: Node | null): Node | null {
+  let cur = node
+  while (cur && cur.type === 'parenthesized_expression') {
+    cur = cur.firstNamedChild
+  }
+  return cur
+}
+
+function rightmostIdentifier(node: Node | null): string | null {
+  const cur = unwrapParens(node)
+  if (!cur) return null
+  if (cur.type === 'identifier') return cleanId(cur)
+  if (cur.type === 'generic_name') {
+    return cleanId(cur.namedChildren.find((c) => c.type === 'identifier') ?? null)
+  }
+  if (
+    cur.type === 'qualified_name' ||
+    cur.type === 'alias_qualified_name' ||
+    cur.type === 'member_access_expression'
+  ) {
+    return rightmostIdentifier(cur.childForFieldName('name'))
   }
   return null
 }
 
-function scanDeclarationStop(
-  tokens: Token[],
-  start: number,
-  end: number,
-): number {
-  let paren = 0
-  let bracket = 0
-  for (let i = start; i < end; i++) {
-    const val = tokens[i]!.value
-    if (val === '(') paren++
-    else if (val === ')') paren = Math.max(0, paren - 1)
-    else if (val === '[') bracket++
-    else if (val === ']') bracket = Math.max(0, bracket - 1)
-    else if (
-      paren === 0 &&
-      bracket === 0 &&
-      (val === '{' || val === ';' || val === '=>' || val === '=')
-    ) {
-      return i
+function formatTypeName(node: Node | null): string | null {
+  if (!node) return null
+  switch (node.type) {
+    case 'identifier':
+      return cleanId(node)
+    case 'predefined_type':
+      return node.text
+    case 'generic_name':
+      return cleanId(node.namedChildren.find((c) => c.type === 'identifier') ?? null)
+    case 'alias_qualified_name':
+      return formatTypeName(node.childForFieldName('name'))
+    case 'qualified_name': {
+      const q = formatTypeName(node.childForFieldName('qualifier'))
+      const n = formatTypeName(node.childForFieldName('name'))
+      return q && n ? `${q}.${n}` : (n ?? q)
     }
-  }
-  return end
-}
-
-function scanNamespaceOrFile(
-  tokens: Token[],
-  start: number,
-  end: number,
-  records: HarmonyPatchRecord[],
-  state: FileScanState,
-): void {
-  let idx = start
-
-  while (idx < end) {
-    if (tokens[idx]!.value === ';') {
-      idx++
-      continue
-    }
-
-    const { nextIdx, attrs } = collectAttributes(tokens, idx, end)
-    idx = nextIdx
-    if (idx >= end) break
-
-    const stopIdx = scanDeclarationStop(tokens, idx, end)
-    const stopVal = tokens[stopIdx]?.value
-
-    // Namespace declaration (block or file-scoped)
-    if (tokens[idx]!.kind === 'id' && tokens[idx]!.value === 'namespace') {
-      if (stopVal === '{') {
-        const closeBrace = findMatchingToken(tokens, stopIdx, end, '{', '}')
-        scanNamespaceOrFile(tokens, stopIdx + 1, closeBrace, records, state)
-        idx = closeBrace + 1
-      } else {
-        idx = stopIdx + 1
-      }
-      continue
-    }
-
-    const typeInfo = findTypeHeader(tokens, idx, stopIdx)
-    if (typeInfo) {
-      if (stopVal === '{') {
-        const closeBrace = findMatchingToken(tokens, stopIdx, end, '{', '}')
-        walkTypeDeclaration(
-          tokens,
-          stopIdx + 1,
-          closeBrace,
-          typeInfo.kind,
-          typeInfo.name,
-          attrs,
-          records,
-          state,
-        )
-        idx = closeBrace + 1
-      } else {
-        walkTypeDeclaration(
-          tokens,
-          stopIdx,
-          stopIdx,
-          typeInfo.kind,
-          typeInfo.name,
-          attrs,
-          records,
-          state,
-        )
-        idx = stopIdx + 1
-      }
-      continue
-    }
-
-    if (stopVal === '{') {
-      const closeBrace = findMatchingToken(tokens, stopIdx, end, '{', '}')
-      idx = closeBrace + 1
-    } else if (stopVal === '=>' || stopVal === '=') {
-      idx = scanToTopLevelSemicolon(tokens, stopIdx + 1, end) + 1
-    } else {
-      idx = stopIdx + 1
-    }
+    case 'array_type':
+    case 'nullable_type':
+    case 'pointer_type':
+    case 'ref_type':
+    case 'scoped_type':
+      return formatTypeName(node.childForFieldName('type'))
+    default:
+      return null
   }
 }
 
-function walkTypeDeclaration(
-  tokens: Token[],
-  bodyStart: number,
-  bodyEnd: number,
-  typeKind: string,
-  className: string,
-  classAttrs: CollectedAttributes,
-  records: HarmonyPatchRecord[],
-  state: FileScanState,
-): void {
-  if (typeKind === 'enum') return
+function extractTypeof(node: Node | null): string | null {
+  const expr = unwrapParens(node)
+  if (!expr || expr.type !== 'typeof_expression') return null
+  const formatted = formatTypeName(expr.childForFieldName('type'))
+  return formatted && formatted.length > 0 ? formatted : null
+}
 
-  const classSpecs = classAttrs.harmonyPatches
-  const classLevelFlags = blankFlags()
-  const methodRecords: HarmonyPatchRecord[] = []
-  const classVarTargets = new Map<string, ManualTarget[]>()
-
-  let idx = bodyStart
-
-  while (idx < bodyEnd) {
-    if (tokens[idx]!.value === ';') {
-      idx++
-      continue
-    }
-
-    const { nextIdx, attrs: memberAttrs } = collectAttributes(tokens, idx, bodyEnd)
-    idx = nextIdx
-    if (idx >= bodyEnd) break
-
-    const headerStart = idx
-    const stopIdx = scanDeclarationStop(tokens, headerStart, bodyEnd)
-    const stopVal = tokens[stopIdx]?.value
-
-    // 1. Nested type declaration
-    const nestedType = findTypeHeader(tokens, headerStart, stopIdx)
-    if (nestedType) {
-      if (stopVal === '{') {
-        const closeBrace = findMatchingToken(tokens, stopIdx, bodyEnd, '{', '}')
-        walkTypeDeclaration(
-          tokens,
-          stopIdx + 1,
-          closeBrace,
-          nestedType.kind,
-          nestedType.name,
-          memberAttrs,
-          records,
-          state,
-        )
-        idx = closeBrace + 1
-      } else {
-        walkTypeDeclaration(
-          tokens,
-          stopIdx,
-          stopIdx,
-          nestedType.kind,
-          nestedType.name,
-          memberAttrs,
-          records,
-          state,
-        )
-        idx = stopIdx + 1
-      }
-      continue
-    }
-
-    // 2. Method / constructor declaration (has parameter list '(' in header)
-    const methodName = extractMethodHeaderName(tokens, headerStart, stopIdx)
-    if (methodName !== null) {
-      const flags: PatchFlags = {
-        prefix: memberAttrs.flags.prefix || methodName === 'Prefix',
-        postfix: memberAttrs.flags.postfix || methodName === 'Postfix',
-        transpiler: memberAttrs.flags.transpiler || methodName === 'Transpiler',
-        finalizer: memberAttrs.flags.finalizer || methodName === 'Finalizer',
-      }
-
-      if (memberAttrs.harmonyPatches.length > 0) {
-        const resolved = mergePatchSpecs(classSpecs, memberAttrs.harmonyPatches)
-        upsertMethodPatchRecord(
-          methodRecords,
-          className,
-          resolved.targetType,
-          resolved.targetMethod,
-          flags,
-        )
-      } else {
-        if (flags.prefix) classLevelFlags.prefix = true
-        if (flags.postfix) classLevelFlags.postfix = true
-        if (flags.transpiler) classLevelFlags.transpiler = true
-        if (flags.finalizer) classLevelFlags.finalizer = true
-      }
-
-      if (stopVal === '{') {
-        const closeBrace = findMatchingToken(tokens, stopIdx, bodyEnd, '{', '}')
-        scanExecutableBody(
-          tokens,
-          stopIdx + 1,
-          closeBrace,
-          className,
-          classVarTargets,
-          records,
-          state,
-        )
-        idx = closeBrace + 1
-      } else if (stopVal === '=>') {
-        const semiIdx = scanToTopLevelSemicolon(tokens, stopIdx + 1, bodyEnd)
-        scanExecutableBody(
-          tokens,
-          stopIdx + 1,
-          semiIdx,
-          className,
-          classVarTargets,
-          records,
-          state,
-        )
-        idx = semiIdx + 1
-      } else {
-        idx = stopIdx + 1
-      }
-      continue
-    }
-
-    // 3. Property / indexer / event / field
-    if (stopVal === '{') {
-      const closeBrace = findMatchingToken(tokens, stopIdx, bodyEnd, '{', '}')
-      scanExecutableBody(
-        tokens,
-        stopIdx + 1,
-        closeBrace,
-        className,
-        classVarTargets,
-        records,
-        state,
-      )
-      if (tokens[closeBrace + 1]?.value === '=') {
-        const semiIdx = scanToTopLevelSemicolon(tokens, closeBrace + 2, bodyEnd)
-        recordFieldTargetInitializers(
-          tokens,
-          headerStart,
-          closeBrace + 1,
-          closeBrace + 2,
-          semiIdx,
-          classVarTargets,
-        )
-        idx = semiIdx + 1
-      } else {
-        idx = closeBrace + 1
-      }
-    } else if (stopVal === '=>') {
-      const semiIdx = scanToTopLevelSemicolon(tokens, stopIdx + 1, bodyEnd)
-      recordFieldTargetInitializers(
-        tokens,
-        headerStart,
-        stopIdx,
-        stopIdx + 1,
-        semiIdx,
-        classVarTargets,
-      )
-      scanExecutableBody(
-        tokens,
-        stopIdx + 1,
-        semiIdx,
-        className,
-        classVarTargets,
-        records,
-        state,
-      )
-      idx = semiIdx + 1
-    } else if (stopVal === '=') {
-      const semiIdx = scanToTopLevelSemicolon(tokens, headerStart, bodyEnd)
-      recordMultiFieldInitializers(tokens, headerStart, semiIdx, classVarTargets)
-      idx = semiIdx + 1
-    } else {
-      idx = stopIdx + 1
-    }
-  }
-
-  if (classSpecs.length > 0) {
-    const hasClassFlags =
-      classLevelFlags.prefix ||
-      classLevelFlags.postfix ||
-      classLevelFlags.transpiler ||
-      classLevelFlags.finalizer
-
-    if (methodRecords.length === 0 || hasClassFlags) {
-      const resolved = mergePatchSpecs(classSpecs)
-      records.push({
-        patchClass: className,
-        targetType: resolved.targetType,
-        targetMethod: resolved.targetMethod,
-        ...classLevelFlags,
-      })
-    }
-  }
-
-  for (const rec of methodRecords) {
-    records.push(rec)
+function decodeEscape(text: string): string {
+  if (!text.startsWith('\\')) return text
+  switch (text[1]) {
+    case 'n':
+      return '\n'
+    case 'r':
+      return '\r'
+    case 't':
+      return '\t'
+    case '0':
+      return '\0'
+    default:
+      return text.slice(1)
   }
 }
 
-const HEADER_MODIFIERS = new Set([
-  'public', 'private', 'protected', 'internal', 'static', 'extern', 'unsafe',
-  'virtual', 'override', 'abstract', 'sealed', 'async', 'new', 'partial', 'readonly', 'ref',
-])
+function extractStringOrNameof(node: Node | null): string | null {
+  const expr = unwrapParens(node)
+  if (!expr) return null
 
-function extractMethodHeaderName(
-  tokens: Token[],
-  start: number,
-  end: number,
-): string | null {
-  let paramParen = -1
-  let parenDepth = 0
-  let angleDepth = 0
-  for (let i = start; i < end; i++) {
-    const tok = tokens[i]!
-    if (parenDepth === 0 && angleDepth === 0) {
-      if (tok.kind === 'id' && (tok.value === 'delegate' || tok.value === 'operator')) {
-        return null
-      }
-      if (tok.value === '<') {
-        angleDepth++
-        continue
-      }
-      if (tok.value === '(') {
-        if (i > start) {
-          const prev = tokens[i - 1]!
-          if (!(prev.kind === 'id' && HEADER_MODIFIERS.has(prev.value))) {
-            paramParen = i
-          }
-        }
-        parenDepth++
-        continue
-      }
-    } else {
-      if (tok.value === '(') parenDepth++
-      else if (tok.value === ')') parenDepth = Math.max(0, parenDepth - 1)
-      else if (parenDepth === 0 && tok.value === '<') angleDepth++
-      else if (parenDepth === 0 && tok.value === '>') angleDepth = Math.max(0, angleDepth - 1)
-    }
+  if (expr.type === 'binary_expression') {
+    if (expr.childForFieldName('operator')?.text !== '+') return null
+    const left = extractStringOrNameof(expr.childForFieldName('left'))
+    if (left === null) return null
+    const right = extractStringOrNameof(expr.childForFieldName('right'))
+    return right === null ? null : left + right
   }
-  if (paramParen <= start) return null
 
-  let nameIdx = paramParen - 1
-  if (tokens[nameIdx]?.value === '>') {
-    let angle = 0
-    for (let j = nameIdx; j >= start; j--) {
-      if (tokens[j]!.value === '>') angle++
-      else if (tokens[j]!.value === '<') {
-        angle--
-        if (angle === 0) {
-          nameIdx = j - 1
-          break
-        }
+  if (expr.type === 'string_literal') {
+    let out = ''
+    for (const child of expr.namedChildren) {
+      if (child.type === 'string_literal_content') out += child.text
+      else if (child.type === 'escape_sequence') out += decodeEscape(child.text)
+    }
+    return out
+  }
+
+  if (expr.type === 'verbatim_string_literal') {
+    return expr.text.slice(2, expr.text.lastIndexOf('"')).replaceAll('""', '"')
+  }
+
+  if (expr.type === 'raw_string_literal') {
+    return expr.namedChildren.find((c) => c.type === 'raw_string_content')?.text ?? ''
+  }
+
+  if (expr.type === 'interpolated_string_expression') {
+    if (expr.namedChildren.some((c) => c.type === 'interpolation')) return null
+    const isVerbatim = expr.namedChildren.some(
+      (c) => c.type === 'interpolation_start' && c.text.includes('@'),
+    )
+    let out = ''
+    for (const child of expr.namedChildren) {
+      if (child.type === 'string_content') {
+        out += isVerbatim ? child.text.replaceAll('""', '"') : child.text
+      } else if (child.type === 'escape_sequence') {
+        out += decodeEscape(child.text)
       }
     }
+    return out
   }
 
-  return nameIdx >= start && tokens[nameIdx]!.kind === 'id' && !HEADER_MODIFIERS.has(tokens[nameIdx]!.value)
-    ? tokens[nameIdx]!.value
-    : null
-}
-
-function upsertMethodPatchRecord(
-  records: HarmonyPatchRecord[],
-  patchClass: string,
-  targetType: string,
-  targetMethod: string | null,
-  flags: PatchFlags,
-): void {
-  const existing = records.find(
-    r =>
-      r.patchClass === patchClass &&
-      r.targetType === targetType &&
-      r.targetMethod === targetMethod,
-  )
-  if (existing) {
-    if (flags.prefix) existing.prefix = true
-    if (flags.postfix) existing.postfix = true
-    if (flags.transpiler) existing.transpiler = true
-    if (flags.finalizer) existing.finalizer = true
-    return
+  if (expr.type === 'invocation_expression' && expr.childForFieldName('function')?.text === 'nameof') {
+    const firstArg = expr
+      .childForFieldName('arguments')
+      ?.namedChildren.find((c) => c.type === 'argument')
+    return firstArg ? rightmostIdentifier(argumentParts(firstArg).expr) : null
   }
-  records.push({
-    patchClass,
-    targetType,
-    targetMethod,
-    ...flags,
-  })
+
+  return null
 }
 
-function recordFieldTargetInitializers(
-  tokens: Token[],
-  headerStart: number,
-  headerEnd: number,
-  exprStart: number,
-  exprEnd: number,
-  out: Map<string, ManualTarget[]>,
-): void {
-  let varName: string | null = null
-  for (let i = headerEnd - 1; i >= headerStart; i--) {
-    if (tokens[i]!.kind === 'id') {
-      varName = tokens[i]!.value
-      break
+function extractMethodType(node: Node | null): string | null {
+  const expr = unwrapParens(node)
+  if (!expr) return null
+  if (expr.type === 'member_access_expression') {
+    if (rightmostIdentifier(expr.childForFieldName('expression')) === 'MethodType') {
+      return cleanId(expr.childForFieldName('name'))
     }
   }
-  if (!varName) return
-  const targets = extractManualTargets(tokens, exprStart, exprEnd)
-  if (targets.length > 0) out.set(varName, targets)
+  for (const child of expr.namedChildren) {
+    const found = extractMethodType(child)
+    if (found) return found
+  }
+  return null
 }
 
-function recordMultiFieldInitializers(
-  tokens: Token[],
-  start: number,
-  end: number,
-  out: Map<string, ManualTarget[]>,
-): void {
-  const declarators = splitTopLevelCommas(tokens, start, end)
-  for (const decl of declarators) {
-    const eqIdx = decl.findIndex(t => t.value === '=')
-    if (eqIdx <= 0) continue
-    const varTok = decl[eqIdx - 1]
-    if (varTok?.kind !== 'id') continue
-    const targets = extractManualTargets(decl, eqIdx + 1, decl.length)
-    if (targets.length > 0) out.set(varTok.value, targets)
+function argumentParts(arg: Node): { name: string | null; expr: Node | null } {
+  const nameNode = arg.childForFieldName('name')
+  const expr = nameNode
+    ? (arg.namedChildren.find((c) => c.id !== nameNode.id) ?? null)
+    : arg.firstNamedChild
+  return { name: cleanId(nameNode), expr }
+}
+
+function getDeclaratorInitializer(decl: Node): Node | null {
+  const nameId = decl.childForFieldName('name')?.id
+  for (const child of decl.namedChildren) {
+    if (child.id === nameId) continue
+    if (child.type === 'bracketed_argument_list' || child.type === 'tuple_pattern') continue
+    return child
   }
+  return null
 }
 
 // #endregion
@@ -918,9 +546,7 @@ function recordMultiFieldInitializers(
 // #region Manual .Patch & .PatchAll Extraction
 
 function scanExecutableBody(
-  tokens: Token[],
-  start: number,
-  end: number,
+  rootNode: Node,
   currentClass: string | null,
   classVarTargets: Map<string, ManualTarget[]>,
   records: HarmonyPatchRecord[],
@@ -929,75 +555,97 @@ function scanExecutableBody(
   const localTargets = new Map<string, ManualTarget[]>()
   const consumedVars = new Set<string>()
 
-  for (let i = start; i < end; i++) {
-    const tok = tokens[i]!
-
-    // 1. foreach (var m in <collectionExpr>)
-    if (tok.kind === 'id' && tok.value === 'foreach' && tokens[i + 1]?.value === '(') {
-      const closeParen = findMatchingToken(tokens, i + 1, end, '(', ')')
-      let inIdx = -1
-      let paren = 0
-      for (let j = i + 2; j < closeParen; j++) {
-        if (tokens[j]!.value === '(') paren++
-        else if (tokens[j]!.value === ')') paren = Math.max(0, paren - 1)
-        else if (paren === 0 && tokens[j]!.kind === 'id' && tokens[j]!.value === 'in') {
-          inIdx = j
-          break
+  const visit = (node: Node): void => {
+    if (node.type === 'foreach_statement') {
+      const left = node.childForFieldName('left')
+      const right = node.childForFieldName('right')
+      const body = node.childForFieldName('body')
+      if (left?.type === 'identifier' && right) {
+        const varName = cleanId(left)
+        if (varName) {
+          bindLocalTargets(localTargets, consumedVars, varName, extractManualTargets(right))
         }
       }
-      if (inIdx > i + 2 && tokens[inIdx - 1]!.kind === 'id') {
-        const varName = tokens[inIdx - 1]!.value
-        const targets = extractManualTargets(tokens, inIdx + 1, closeParen)
-        bindLocalTargets(localTargets, consumedVars, varName, targets)
-      }
-      continue
+      if (right) visit(right)
+      if (body) visit(body)
+      return
     }
 
-    // 2. Local variable assignment: varName = <rhsExpr>
-    if (tok.kind === 'id' && tokens[i + 1]?.value === '=') {
-      // Skip named property initializers inside Patch(original = ...) or new Foo { x = ... }?
-      // Recording varName -> targets is still safe because targets are ONLY emitted
-      // if varName is later passed as the `original` argument to `.Patch(varName, ...)`.
-      const rhsEnd = scanAssignmentRhsEnd(tokens, i + 2, end)
-      const targets = extractManualTargets(tokens, i + 2, rhsEnd)
-      bindLocalTargets(localTargets, consumedVars, tok.value, targets)
-      continue
+    if (node.type === 'variable_declarator') {
+      const varName = cleanId(node.childForFieldName('name'))
+      const initExpr = getDeclaratorInitializer(node)
+      if (varName && initExpr) {
+        bindLocalTargets(localTargets, consumedVars, varName, extractManualTargets(initExpr))
+      }
+      if (initExpr) visit(initExpr)
+      return
     }
 
-    // 3. .PatchAll(...) and .Patch(original, ...)
-    if (tok.value === '.' && tokens[i + 1]?.kind === 'id' && tokens[i + 2]?.value === '(') {
-      const callName = tokens[i + 1]!.value
-
-      if (callName === 'PatchAll' && !state.patchAllSeen) {
-        const rec = blankRecord()
-        rec.patchClass = currentClass
-        rec.targetType = '*Assembly*'
-        records.push(rec)
-        state.patchAllSeen = true
-        continue
+    if (node.type === 'assignment_expression' && node.childForFieldName('operator')?.text === '=') {
+      const left = node.childForFieldName('left')
+      const right = node.childForFieldName('right')
+      const varName =
+        left?.type === 'identifier'
+          ? cleanId(left)
+          : left?.type === 'member_access_expression'
+            ? cleanId(left.childForFieldName('name'))
+            : null
+      if (varName && right) {
+        bindLocalTargets(localTargets, consumedVars, varName, extractManualTargets(right))
       }
+      if (left) visit(left)
+      if (right) visit(right)
+      return
+    }
 
-      if (callName === 'Patch') {
-        const closeParen = findMatchingToken(tokens, i + 2, end, '(', ')')
-        const patchArgs = splitTopLevelCommas(tokens, i + 3, closeParen)
-        const originalArg = selectOriginalPatchArg(patchArgs)
-        if (!originalArg) continue
+    if (node.type === 'invocation_expression') {
+      const fn = node.childForFieldName('function')
+      const argList = node.childForFieldName('arguments')
+      if (fn?.type === 'member_access_expression') {
+        const receiver = fn.childForFieldName('expression')
+        if (receiver) visit(receiver)
 
-        const flags = manualPatchFlags(patchArgs)
-        let targets = extractManualTargets(originalArg, 0, originalArg.length)
-        if (targets.length === 0) {
-          const refVar = extractReferencedVarName(originalArg)
-          if (refVar) {
-            targets = localTargets.get(refVar) ?? classVarTargets.get(refVar) ?? []
-            if (localTargets.has(refVar)) consumedVars.add(refVar)
+        const callName = cleanId(fn.childForFieldName('name'))
+        if (callName === 'PatchAll' && !state.patchAllSeen) {
+          records.push({
+            patchClass: currentClass,
+            targetType: '*Assembly*',
+            targetMethod: null,
+            ...blankFlags(),
+          })
+          state.patchAllSeen = true
+        } else if (callName === 'Patch' && argList) {
+          const args = argList.namedChildren.filter((c) => c.type === 'argument')
+          const originalExpr = selectOriginalPatchArg(args)
+          if (originalExpr) {
+            const flags = manualPatchFlags(args)
+            let targets = extractManualTargets(originalExpr)
+            if (targets.length === 0) {
+              const refVar = extractReferencedVarName(originalExpr)
+              if (refVar) {
+                targets = localTargets.get(refVar) ?? classVarTargets.get(refVar) ?? []
+                if (localTargets.has(refVar)) consumedVars.add(refVar)
+              }
+            }
+            for (const target of targets.length
+              ? targets
+              : [{ targetType: 'dynamic', targetMethod: null }]) {
+              upsertPatchRecord(records, currentClass, target.targetType, target.targetMethod, flags)
+            }
           }
         }
-        for (const target of targets.length ? targets : [{ targetType: 'dynamic', targetMethod: null }]) {
-          pushUniqueManualRecord(records, currentClass, target, flags)
-        }
+
+        if (argList) visit(argList)
+        return
       }
     }
+
+    for (const child of node.namedChildren) {
+      visit(child)
+    }
   }
+
+  visit(rootNode)
 }
 
 function bindLocalTargets(
@@ -1022,262 +670,207 @@ function bindLocalTargets(
   }
 }
 
-function scanAssignmentRhsEnd(tokens: Token[], start: number, end: number): number {
-  let paren = 0
-  let bracket = 0
-  let brace = 0
-  for (let i = start; i < end; i++) {
-    const val = tokens[i]!.value
-    if (val === '(') paren++
-    else if (val === ')') {
-      if (paren === 0) return i
-      paren--
-    } else if (val === '[') bracket++
-    else if (val === ']') {
-      if (bracket === 0) return i
-      bracket--
-    } else if (val === '{') brace++
-    else if (val === '}') {
-      if (brace === 0) return i
-      brace--
-    } else if (
-      (val === ';' || val === ',') &&
-      paren === 0 &&
-      bracket === 0 &&
-      brace === 0
-    ) {
-      return i
-    }
-  }
-  return end
-}
-
-function selectOriginalPatchArg(args: Token[][]): Token[] | null {
+function selectOriginalPatchArg(args: Node[]): Node | null {
   for (const arg of args) {
-    if (arg[0]?.kind === 'id' && arg[0].value === 'original' && arg[1]?.value === ':') {
-      return arg.slice(2)
-    }
+    const { name, expr } = argumentParts(arg)
+    if (name === 'original') return expr
   }
   const first = args[0]
   if (!first) return null
-  if (first[0]?.kind === 'id' && first[1]?.value === ':') return null
-  return first
+  const { name, expr } = argumentParts(first)
+  return name ? null : expr
 }
 
-const PATCH_PARAMETERS = ['original', 'prefix', 'postfix', 'transpiler', 'finalizer'] as const
-
-function manualPatchFlags(args: Token[][]): PatchFlags {
+function manualPatchFlags(args: Node[]): PatchFlags {
   const flags = blankFlags()
   for (const [i, arg] of args.entries()) {
-    const named = arg[0]?.kind === 'id' && arg[1]?.value === ':'
-    const name = named ? arg[0]!.value : PATCH_PARAMETERS[i]
-    if (name !== 'prefix' && name !== 'postfix' && name !== 'transpiler' && name !== 'finalizer') continue
-    const value = named ? arg.slice(2) : arg
-    flags[name] = !(value.length === 1 && value[0]?.kind === 'id' && value[0].value === 'null')
+    const { name, expr } = argumentParts(arg)
+    const paramName = name ?? PATCH_PARAMETERS[i]
+    if (
+      paramName !== 'prefix' &&
+      paramName !== 'postfix' &&
+      paramName !== 'transpiler' &&
+      paramName !== 'finalizer'
+    ) {
+      continue
+    }
+    const unwrapped = unwrapParens(expr)
+    flags[paramName] = unwrapped !== null && unwrapped.type !== 'null_literal'
   }
   return flags
 }
 
-function extractReferencedVarName(arg: Token[]): string | null {
-  if (arg.length === 1 && arg[0]!.kind === 'id') {
-    return arg[0]!.value
+function extractReferencedVarName(node: Node | null): string | null {
+  let cur = node
+  while (cur) {
+    if (cur.type === 'parenthesized_expression') cur = cur.firstNamedChild
+    else if (cur.type === 'cast_expression') cur = cur.childForFieldName('value')
+    else break
   }
-  if (arg.length === 3 && arg[1]!.value === '.' && arg[2]!.kind === 'id') {
-    return arg[2]!.value
-  }
-  if (arg[0]?.value === '(') {
-    const closeCast = findMatchingToken(arg, 0, arg.length, '(', ')')
-    if (closeCast === arg.length - 2 && arg[closeCast + 1]?.kind === 'id') {
-      return arg[closeCast + 1]!.value
-    }
-  }
+  if (!cur) return null
+  if (cur.type === 'identifier') return cleanId(cur)
+  if (cur.type === 'member_access_expression') return cleanId(cur.childForFieldName('name'))
   return null
 }
 
-function extractManualTargets(
-  tokens: Token[],
-  start: number,
-  end: number,
-): ManualTarget[] {
-  const results: ManualTarget[] = []
+function getCallArgs(inv: Node): Node[] {
+  const argList = inv.childForFieldName('arguments')
+  if (!argList) return []
+  const args: Node[] = []
+  for (const child of argList.namedChildren) {
+    if (child.type !== 'argument') continue
+    const { expr } = argumentParts(child)
+    if (expr) args.push(expr)
+  }
+  return args
+}
 
-  for (let i = start; i < end; i++) {
-    // Pattern A: AccessTools.<Helper>(...)
-    if (
-      tokens[i]!.kind === 'id' &&
-      tokens[i]!.value === 'AccessTools' &&
-      tokens[i + 1]?.value === '.' &&
-      tokens[i + 2]?.kind === 'id' &&
-      tokens[i + 3]?.value === '('
-    ) {
-      const helper = tokens[i + 2]!.value
-      const closeParen = findMatchingToken(tokens, i + 3, end, '(', ')')
-      const args = splitTopLevelCommas(tokens, i + 4, closeParen)
-      const target = parseAccessToolsCall(helper, args, tokens, closeParen + 1, end)
-      if (target) results.push(target)
-      i = closeParen
-      continue
+function parseAccessToolsInvocation(inv: Node): { helper: string; args: Node[] } | null {
+  const fn = inv.childForFieldName('function')
+  if (fn?.type !== 'member_access_expression') return null
+  if (rightmostIdentifier(fn.childForFieldName('expression')) !== 'AccessTools') return null
+  const helper = cleanId(fn.childForFieldName('name'))
+  return helper ? { helper, args: getCallArgs(inv) } : null
+}
+
+function extractManualTargets(node: Node): ManualTarget[] {
+  if (node.type === 'invocation_expression') {
+    const fn = node.childForFieldName('function')
+    if (fn?.type === 'member_access_expression') {
+      const callName = cleanId(fn.childForFieldName('name'))
+      const receiver = unwrapParens(fn.childForFieldName('expression'))
+
+      if (
+        (callName === 'GetGetMethod' ||
+          callName === 'GetMethod' ||
+          callName === 'GetSetMethod' ||
+          callName === 'SetMethod') &&
+        receiver?.type === 'invocation_expression'
+      ) {
+        const inner = parseAccessToolsInvocation(receiver)
+        if (inner && (inner.helper === 'Property' || inner.helper === 'DeclaredProperty')) {
+          const target = parseAccessToolsCall(inner.helper, inner.args, callName)
+          if (target) return [target]
+        }
+      }
+
+      const typeName = extractTypeof(receiver)
+      if (typeName) {
+        const args = getCallArgs(node)
+        if (callName === 'GetMethod' && args[0]) {
+          const m = extractStringOrNameof(args[0])
+          if (m) return [{ targetType: typeName, targetMethod: m }]
+        } else if (callName === 'GetConstructor') {
+          return [{ targetType: typeName, targetMethod: '.ctor' }]
+        }
+      }
     }
 
-    // Pattern B: typeof(T).GetMethod("M", ...) / typeof(T).GetConstructor(...)
-    if (
-      tokens[i]!.kind === 'id' &&
-      tokens[i]!.value === 'typeof' &&
-      tokens[i + 1]?.value === '('
-    ) {
-      const closeTypeof = findMatchingToken(tokens, i + 1, end, '(', ')')
-      const typeName = extractTypeof(tokens.slice(i, closeTypeof + 1))
-      if (
-        typeName &&
-        tokens[closeTypeof + 1]?.value === '.' &&
-        tokens[closeTypeof + 2]?.kind === 'id' &&
-        tokens[closeTypeof + 3]?.value === '('
-      ) {
-        const reflMethod = tokens[closeTypeof + 2]!.value
-        const closeCall = findMatchingToken(tokens, closeTypeof + 3, end, '(', ')')
-        const reflArgs = splitTopLevelCommas(tokens, closeTypeof + 4, closeCall)
-
-        if (reflMethod === 'GetMethod' && reflArgs[0]) {
-          const m = extractStringOrNameof(reflArgs[0])
-          if (m) results.push({ targetType: typeName, targetMethod: m })
-        } else if (reflMethod === 'GetConstructor') {
-          results.push({ targetType: typeName, targetMethod: '.ctor' })
-        }
-        i = closeCall
-      }
+    const atCall = parseAccessToolsInvocation(node)
+    if (atCall) {
+      const target = parseAccessToolsCall(atCall.helper, atCall.args)
+      if (target) return [target]
     }
   }
 
+  const results: ManualTarget[] = []
+  for (const child of node.namedChildren) {
+    results.push(...extractManualTargets(child))
+  }
   return results
+}
+
+function prefixAccessor(name: string, prefix: 'get_' | 'set_'): string {
+  return name.startsWith(prefix) ? name : `${prefix}${name}`
+}
+
+function parseColonPair(raw: string): ManualTarget | null {
+  const colon = raw.lastIndexOf(':')
+  if (colon <= 0 || colon >= raw.length - 1) return null
+  return {
+    targetType: raw.slice(0, colon).trim(),
+    targetMethod: raw.slice(colon + 1).trim(),
+  }
+}
+
+function resolveTypeAndMember(args: Node[], allowColon: boolean): ManualTarget | null {
+  const arg0 = args[0]
+  if (!arg0) return null
+  const typeName = extractTypeof(arg0)
+  if (typeName && args[1]) {
+    const member = extractStringOrNameof(args[1])
+    if (member) return { targetType: typeName, targetMethod: member }
+  }
+  if (!allowColon) return null
+  const str0 = extractStringOrNameof(arg0)
+  return str0 ? parseColonPair(str0) : null
 }
 
 function parseAccessToolsCall(
   helper: string,
-  args: Token[][],
-  allTokens: Token[],
-  afterParenIdx: number,
-  end: number,
+  args: Node[],
+  accessorMethod?: string,
 ): ManualTarget | null {
-  const arg0 = args[0]
-  if (!arg0) return null
-
-  const parseColonPair = (raw: string): ManualTarget | null => {
-    const colon = raw.lastIndexOf(':')
-    if (colon <= 0 || colon >= raw.length - 1) return null
-    return {
-      targetType: raw.slice(0, colon).trim(),
-      targetMethod: raw.slice(colon + 1).trim(),
-    }
-  }
-
   if (helper === 'Method' || helper === 'DeclaredMethod') {
-    const typeName = extractTypeof(arg0)
-    if (typeName && args[1]) {
-      const method = extractStringOrNameof(args[1])
-      if (method) return { targetType: typeName, targetMethod: method }
-    }
-    const str0 = extractStringOrNameof(arg0)
-    return str0 ? parseColonPair(str0) : null
+    return resolveTypeAndMember(args, true)
   }
-
   if (helper === 'PropertyGetter' || helper === 'DeclaredPropertyGetter') {
-    const typeName = extractTypeof(arg0)
-    if (typeName && args[1]) {
-      const prop = extractStringOrNameof(args[1])
-      if (prop) {
-        return {
-          targetType: typeName,
-          targetMethod: prop.startsWith('get_') ? prop : `get_${prop}`,
-        }
-      }
-    }
-    const str0 = extractStringOrNameof(arg0)
-    const pair = str0 ? parseColonPair(str0) : null
-    if (pair && pair.targetMethod) {
-      pair.targetMethod = pair.targetMethod.startsWith('get_')
-        ? pair.targetMethod
-        : `get_${pair.targetMethod}`
-    }
-    return pair
+    const target = resolveTypeAndMember(args, true)
+    if (target?.targetMethod) target.targetMethod = prefixAccessor(target.targetMethod, 'get_')
+    return target
   }
-
   if (helper === 'PropertySetter' || helper === 'DeclaredPropertySetter') {
-    const typeName = extractTypeof(arg0)
-    if (typeName && args[1]) {
-      const prop = extractStringOrNameof(args[1])
-      if (prop) {
-        return {
-          targetType: typeName,
-          targetMethod: prop.startsWith('set_') ? prop : `set_${prop}`,
-        }
-      }
-    }
-    const str0 = extractStringOrNameof(arg0)
-    const pair = str0 ? parseColonPair(str0) : null
-    if (pair && pair.targetMethod) {
-      pair.targetMethod = pair.targetMethod.startsWith('set_')
-        ? pair.targetMethod
-        : `set_${pair.targetMethod}`
-    }
-    return pair
+    const target = resolveTypeAndMember(args, true)
+    if (target?.targetMethod) target.targetMethod = prefixAccessor(target.targetMethod, 'set_')
+    return target
   }
-
   if (helper === 'Property' || helper === 'DeclaredProperty') {
-    const typeName = extractTypeof(arg0)
-    if (typeName && args[1]) {
-      const prop = extractStringOrNameof(args[1])
-      if (prop) {
-        const nextDot =
-          afterParenIdx + 1 < end && allTokens[afterParenIdx]?.value === '.'
-            ? allTokens[afterParenIdx + 1]?.value
-            : undefined
-        if (nextDot === 'GetGetMethod' || nextDot === 'GetMethod') {
-          return {
-            targetType: typeName,
-            targetMethod: prop.startsWith('get_') ? prop : `get_${prop}`,
-          }
-        }
-        if (nextDot === 'GetSetMethod' || nextDot === 'SetMethod') {
-          return {
-            targetType: typeName,
-            targetMethod: prop.startsWith('set_') ? prop : `set_${prop}`,
-          }
-        }
-        return { targetType: typeName, targetMethod: prop }
-      }
+    const target = resolveTypeAndMember(args, false)
+    if (!target?.targetMethod) return target
+    if (accessorMethod === 'GetGetMethod' || accessorMethod === 'GetMethod') {
+      target.targetMethod = prefixAccessor(target.targetMethod, 'get_')
+    } else if (accessorMethod === 'GetSetMethod' || accessorMethod === 'SetMethod') {
+      target.targetMethod = prefixAccessor(target.targetMethod, 'set_')
     }
-    return null
+    return target
   }
-
   if (helper === 'Constructor' || helper === 'DeclaredConstructor') {
-    const typeName = extractTypeof(arg0)
+    const typeName = extractTypeof(args[0] ?? null)
     return typeName ? { targetType: typeName, targetMethod: '.ctor' } : null
   }
-
   if (helper === 'StaticConstructor' || helper === 'DeclaredStaticConstructor') {
-    const typeName = extractTypeof(arg0)
+    const typeName = extractTypeof(args[0] ?? null)
     return typeName ? { targetType: typeName, targetMethod: '.cctor' } : null
   }
-
   return null
 }
 
-function pushUniqueManualRecord(
+function upsertPatchRecord(
   records: HarmonyPatchRecord[],
   patchClass: string | null,
-  target: ManualTarget,
+  targetType: string,
+  targetMethod: string | null,
   flags: PatchFlags,
 ): void {
-  const existing = records.find(r => r.patchClass === patchClass &&
-    r.targetType === target.targetType && r.targetMethod === target.targetMethod)
-  if (!existing) {
-    records.push({ patchClass, ...target, ...flags })
+  const existing = records.find(
+    (r) =>
+      r.patchClass === patchClass &&
+      r.targetType === targetType &&
+      r.targetMethod === targetMethod,
+  )
+  if (existing) {
+    existing.prefix ||= flags.prefix
+    existing.postfix ||= flags.postfix
+    existing.transpiler ||= flags.transpiler
+    existing.finalizer ||= flags.finalizer
     return
   }
-  existing.prefix ||= flags.prefix
-  existing.postfix ||= flags.postfix
-  existing.transpiler ||= flags.transpiler
-  existing.finalizer ||= flags.finalizer
+  records.push({
+    patchClass,
+    targetType,
+    targetMethod,
+    ...flags,
+  })
 }
 
 // #endregion

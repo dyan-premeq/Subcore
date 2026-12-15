@@ -6,7 +6,6 @@ import { readFile } from './tools/read-file'
 import { listDirectory, listDirectoryOutputSchema } from './tools/list-directory'
 import { getDefDetails, defDetailsOutputSchema } from './tools/get-def-details'
 import { searchDefs, searchDefsOutputSchema } from './tools/search-defs'
-import { readCsharpSymbol } from './tools/read-csharp-symbol'
 import { listMods, listModsOutputSchema } from './tools/list-mods'
 import { searchPatches, searchPatchesOutputSchema } from './tools/search-patches'
 import { searchHarmony, searchHarmonyOutputSchema } from './tools/search-harmony'
@@ -285,8 +284,10 @@ function registerTools(server: McpServer) {
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ symbol, memberName, file_path }) =>
-      withReadContext(({ db, sandbox }) => readCsharpSymbol(db, sandbox, symbol, memberName, file_path)),
+    async ({ symbol, memberName, file_path }) => {
+      const { readCsharpSymbol } = await import('./tools/read-csharp-symbol')
+      return withReadContext(({ db, sandbox }) => readCsharpSymbol(db, sandbox, symbol, memberName, file_path))
+    },
   )
 
   // tool: list mods

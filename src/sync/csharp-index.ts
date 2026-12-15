@@ -1,44 +1,57 @@
-import { maskCsharp } from '../utils/csharp-lexer'
+import {
+  CSHARP_TYPE_NODES,
+  cleanId,
+  unwrapPreproc,
+  withCsharpTree,
+  type Node,
+} from '../utils/csharp-parser'
 import { extractHarmonyPatches } from '../utils/harmony-parse'
 import type { CsharpInsertRow } from '../repositories/csharp-repo'
 
-const IDENTIFIER = String.raw`@?[\p{L}_][\p{L}\p{N}_]*`
-const DECLARATIONS = new RegExp(
-  String.raw`(?<![\w@])namespace\s+(${IDENTIFIER}(?:\s*\.\s*${IDENTIFIER})*)\s*([;{])` +
-  String.raw`|(?<![\w@])(?:class|struct|interface|enum|record(?:\s+(?:class|struct))?)\s+(${IDENTIFIER})(?=\s*(?:[<(:{;]|where\b))` +
-  String.raw`|[{}\n]`,
-  'gu',
-)
+type TypeDeclRow = Omit<CsharpInsertRow, 'filePath' | 'modId'>
 
-function extractTypeDeclarations(content: string): Omit<CsharpInsertRow, 'filePath' | 'modId'>[] {
-  const rows: Omit<CsharpInsertRow, 'filePath' | 'modId'>[] = []
-  const namespaces: { depth: number; parent: string }[] = []
-  let namespace = ''
-  let depth = 0
-  let line = 0
+function extractTypeDeclarations(root: Node): TypeDeclRow[] {
+  const rows: TypeDeclRow[] = []
 
-  for (const [text, name, delimiter, typeName] of maskCsharp(content).matchAll(DECLARATIONS)) {
-    if (name !== undefined) {
-      if (delimiter === '{') namespaces.push({ depth: ++depth, parent: namespace })
-      namespace = (namespace ? namespace + '.' : '') + name.replace(/[\s@]/g, '')
-    } else if (typeName !== undefined) {
-      rows.push({ namespace, typeName: typeName.replace(/^@/, ''), startLine: line })
-    } else if (text === '{') {
-      depth++
-    } else if (text === '}') {
-      if (namespaces.at(-1)?.depth === depth) namespace = namespaces.pop()!.parent
-      depth--
+  function walk(nodes: readonly (Node | null)[], namespace: string): void {
+    for (const node of unwrapPreproc(nodes)) {
+      if (node.type === 'file_scoped_namespace_declaration') {
+        const name = node.childForFieldName('name')
+        if (name) {
+          const ns = name.text.replace(/[\s@]/g, '')
+          if (ns) namespace = namespace ? `${namespace}.${ns}` : ns
+        }
+      } else if (node.type === 'namespace_declaration') {
+        const name = node.childForFieldName('name')
+        const body = node.childForFieldName('body')
+        if (body) {
+          const ns = name ? name.text.replace(/[\s@]/g, '') : ''
+          const childNs = ns ? (namespace ? `${namespace}.${ns}` : ns) : namespace
+          walk(body.namedChildren, childNs)
+        }
+      } else if (CSHARP_TYPE_NODES.has(node.type)) {
+        const nameNode = node.childForFieldName('name')
+        const typeName = cleanId(nameNode)
+        if (nameNode && typeName) {
+          rows.push({ namespace, typeName, startLine: nameNode.startPosition.row })
+        }
+        if (node.type !== 'enum_declaration') {
+          const body = node.childForFieldName('body')
+          if (body) walk(body.namedChildren, namespace)
+        }
+      }
     }
-    for (let i = text.indexOf('\n'); i !== -1; i = text.indexOf('\n', i + 1)) line++
   }
+
+  walk(root.namedChildren, '')
   return rows
 }
 
 export function analyzeCsharp(content: string, skipHarmony: boolean) {
-  return {
-    types: extractTypeDeclarations(content),
+  return withCsharpTree(content, (tree) => ({
+    types: extractTypeDeclarations(tree.rootNode),
     patches: !skipHarmony && /Harmony|\.\s*Patch(?:All)?\s*\(/.test(content)
-      ? extractHarmonyPatches(content)
+      ? extractHarmonyPatches(tree.rootNode)
       : [],
-  }
+  }))
 }
