@@ -64,7 +64,8 @@ bun run sync
 bun run sync "/path/to/RimWorld"
 ```
 
-> **存储**　`dist/index.db` 保存索引、同步元数据和压缩的 XML、手写及反编译 C#。运行 `bun run sync` 即可重建索引。同步不修改游戏和 Mod 目录。
+> `dist/index.db` 保存索引、同步元数据和压缩的 XML、手写及反编译 C#。运行 `bun run sync` 即可重建索引。
+>
 > 根据 [RimWorld EULA](https://rimworldgame.com/eula)，为开发 Mod 反编译游戏代码是允许的。
 
 ---
@@ -134,7 +135,7 @@ bun run sync "/path/to/RimWorld" \
 
 ## 接入 AI 客户端
 
-Subcore 内置了 MCP server `instructions` 和各工具的参数说明，支持 MCP 的客户端连上之后会自动告诉模型该怎么选工具、怎么核对代码，一般不需要自己手写提示词。
+Subcore 内置了 MCP server `instructions` 和各工具的参数说明，支持 MCP 的客户端连上之后会自动告诉模型该怎么选工具、怎么核对代码。
 
 ### Stdio 模式（Claude Code、Cursor、Claude Desktop、Antigravity 等）
 
@@ -198,7 +199,7 @@ bun run start:http
 ### 查 Patch 和 Harmony
 
 - **`search_patches`** 可按 `defName`、`packageId` 或 `opClass` 查询。单独使用 `unresolvedOnly: true` 可列出不支持的自定义操作和求值错误，包括无法定位目标的操作。
-- **补丁覆盖范围**　`unresolvedPatchCount` 统计整个配置中未求值的操作。`possibleDefs` 和 `get_def_details` 的 `possiblePatches` 根据操作及其嵌套 XML 中的 `<defName>` 和 XPath 的 `defName = "..."` 提取线索。这些线索不计入 `patchedBy`。动态目标可能没有线索，需查对应的补丁文件、设置和 C#。
+- **补丁覆盖范围**　`unresolvedPatchCount` 统计整个配置中未求值的操作。`possibleDefs` 和 `get_def_details` 的 `possiblePatches` 根据操作及其嵌套 XML 中的 `<defName>` 和 XPath 的 `defName = "..."` 提取线索。
 - **`search_harmony`** — 反查 Harmony 补丁，支持按目标类 `targetType`、目标方法 `targetMethod` 或来源 `mod` 过滤。基于静态解析；运行时动态拼目标的补丁会标成 `dynamic`，需要再去读对应源码。
 
 ### 看 C# 和源码文件
@@ -231,8 +232,8 @@ bun run start:http
 ### 贴合 RimWorld 加载规则
 
 1. **加载顺序**：既支持按 `About.xml` 的 `loadAfter` / `loadBefore` / 依赖自动拓扑排序，也支持 `autoOrder: false` 原样照搬玩家顺序。
-2. **先 Patch 后继承**：和 RimWorld 的 `LoadedModManager` 一致，先在原始 Def 树上按顺序跑完 `PatchOperation`，再做 `XmlInheritance` 继承展开。两个阶段共用同一份 `libxml2-wasm` DOM，中间不经过 JSON 转换。
-3. XML 求值读取和全文索引相同的快照内容。结果按 `(defType, defName)` 保存，记录来源文件和已确认的修改者。`defType` 是 XML 标签，运行时实例的 `Class` 可能不同。
+2. **先 Patch 后继承**：和 RimWorld 的 `LoadedModManager` 一致，先在原始 Def 树上按顺序跑完 `PatchOperation`，再做 `XmlInheritance` 继承展开。
+3. XML 求值读取和全文索引相同的快照内容。结果按 `(defType, defName)` 保存，记录来源文件和已确认的修改者。
 
 ---
 
