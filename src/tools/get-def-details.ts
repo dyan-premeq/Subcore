@@ -7,10 +7,16 @@ import {
   searchDefRows,
   type DefDetailOptions,
 } from '../repositories/defs-repo'
+import { patchWarning } from './search-patches'
+import { searchPatchOps, unresolvedPatchCount } from '../repositories/patches-repo'
 import { getPackageIdMap } from '../repositories/mods-repo'
 
 /** Registered as outputSchema for get_def_details in server.ts. */
 export const defDetailsOutputSchema = z.object({
+  unresolvedPatchCount: z.number().optional(),
+  possiblePatches: z.array(z.object({
+    packageId: z.string(), filePath: z.string(), seq: z.number(), opClass: z.string(), status: z.string(),
+  })).optional(),
   lineage: z.array(
     z.object({ defType: z.string(), packageId: z.string(), loadOrder: z.number() }),
   ).describe('Authored definitions in load order for each returned Def type.'),
@@ -36,6 +42,14 @@ export function getDefDetails(
 ): StructuredToolResponse<DefDetailsStructured> {
   const rows = getDefDetailsRows(db, defName, defType, options)
 
+  const patched = options.view !== 'raw'
+  const count = patched ? unresolvedPatchCount(db) : 0
+  const possiblePatches = count ? searchPatchOps(db, { defName, unresolvedOnly: true }, count)
+    .map(({ packageId, filePath, seq, opClass, status }) => ({ packageId, filePath, seq, opClass, status })) : []
+  const warning = patchWarning(count) + possiblePatches.map(p =>
+    'Possible effect only: ' + p.opClass + ' (' + p.status + ') ' + p.filePath + ' #' + p.seq + '\n',
+  ).join('')
+
   if (rows.length === 0) {
     let errorText = `Def \`${defName}\`${
       defType ? ` (type: ${defType})` : ''
@@ -50,7 +64,7 @@ export function getDefDetails(
       errorText += `\nDid you mean: ${suggestions}`
     }
 
-    return textResponse(errorText, true)
+    return textResponse(warning + errorText, true)
   }
 
   const sections: string[] = []
@@ -70,8 +84,11 @@ export function getDefDetails(
       return source
     }
     const patchedBy = (JSON.parse(changedBy!) as number[]).map(id => packageIds.get(id)!)
-    sections.push('Effective ' + heading + '\nPatched by: ' + (patchedBy.join(', ') || '(none)') + '\n' + xml)
+    sections.push('Static XML ' + heading + '\nPatched by: ' + (patchedBy.join(', ') || '(none)') + '\n' + xml)
     return { ...source, patchedBy }
   })
-  return { ...textResponse(sections.join('\n\n')), structuredContent: { lineage, defs } }
+  return {
+    ...textResponse(warning + sections.join('\n\n')),
+    structuredContent: { lineage, defs, ...(patched && { unresolvedPatchCount: count, possiblePatches }) },
+  }
 }

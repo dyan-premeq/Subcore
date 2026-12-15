@@ -37,6 +37,7 @@ export interface PatchOpRecord extends NodeOrigin {
   xpath: string | null
   /** defNames of the defs this op selected or introduced (backfilled for reverse lookup) */
   targetDefs: string[]
+  possibleDefs?: string[]
   status: PatchOpStatus
 }
 
@@ -291,6 +292,11 @@ export class PatchEvaluator {
       record.status = 'error'
       console.warn(`[patch-evaluator] ${record.opClass} failed in ${filePath}: ${error}`)
       return false
+    } finally {
+      if (record.status === 'unsupported-custom' || record.status === 'error') {
+        record.xpath = childText(opEl, 'xpath')
+        record.possibleDefs = possibleDefs(opEl)
+      }
     }
     return this.applySuccessModifier(opEl, record, raw)
   }
@@ -848,6 +854,19 @@ export class PatchEvaluator {
 }
 
 // #region Module-level helpers
+
+// Inspect literals even inside custom wrappers. A mention is never evidence of a mutation.
+function possibleDefs(operation: XmlElement): string[] {
+  const names = new Set<string>()
+  for (const node of operation.find('.//xpath | .//defName')) {
+    if (!(node instanceof XmlElement)) continue
+    if (node.name === 'defName') names.add(node.content.trim())
+    else {
+      for (const match of node.content.matchAll(/\bdefName\s*=\s*(['"])(.*?)\1/g)) names.add(match[2]!)
+    }
+  }
+  return [...names].filter(Boolean)
+}
 
 function nodePtr(node: XmlNode): number {
   const ptr = (node as unknown as { _nodePtr?: number })._nodePtr

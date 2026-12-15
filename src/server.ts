@@ -51,8 +51,10 @@ Verification & data boundaries:
   mod's About/About.xml with read_file when asked. Dependency PROBLEMS
   (missing, incompatible, cycles, version mismatch) already appear in
   list_mods warnings -- do not re-derive them.
-- The patched view is a static evaluation, not the running game; it reports
-  unsupported operations.
+- Patched XML is a static estimate. unresolvedPatchCount covers the whole profile.
+  possiblePatches and possibleDefs are literal mentions, never proof a patch ran.
+  Use search_patches(unresolvedOnly=true) to inspect unresolved operations, including
+  those without a known target. Verify settings and custom C# before claiming runtime values.
 - For mods shipping DLLs, read_csharp_symbol and search_harmony use decompiled code.
   Bundled source is searchable separately. Check list_mods warnings for missing assemblies.
   Harmony targets marked dynamic need source inspection.`
@@ -179,7 +181,7 @@ function registerTools(server: McpServer) {
     {
       title: 'Get Def details',
       description:
-        '"What is inside this def, and which mod overrode it?" Full XML for one exact defName plus its override lineage. Requires the exact defName; use search_defs if you only have a partial name or a label.',
+        '"What is inside this def, and which mod overrode it?" Static XML for one exact defName, its override lineage and possible unresolved patches. Requires the exact defName; use search_defs if you only have a partial name or a label.',
       inputSchema: z.strictObject({
         defName: z.string().describe('Exact defName (e.g. `Gun_Revolver`).'),
         defType: z
@@ -190,7 +192,7 @@ function registerTools(server: McpServer) {
           .enum(['patched', 'raw'])
           .default('patched')
           .describe(
-            'patched returns the surviving definition after patches and inheritance. raw returns XML as authored.',
+            'patched returns static XML after supported patches and inheritance. raw returns XML as authored.',
           ),
         mod: z
           .string()
@@ -332,12 +334,15 @@ function registerTools(server: McpServer) {
           .string()
           .optional()
           .describe(
-            'Find operations that directly selected or introduced this defName (e.g. `Pawn`).',
+            'Find direct targets and literal mentions in unresolved operations. possibleDefs are unconfirmed.',
           ),
         packageId: z
           .string()
           .optional()
           .describe('Filter by patch-owning mod packageId (e.g. `mehni.pickupandhaul`).'),
+        unresolvedOnly: z.boolean().default(false).describe(
+          'List unsupported custom operations and evaluation errors, including unknown targets. Can be used alone.',
+        ),
         opClass: z
           .string()
           .optional()
@@ -355,8 +360,8 @@ function registerTools(server: McpServer) {
       outputSchema: searchPatchesOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ defName, packageId, opClass, limit }) =>
-      withReadDb(db => searchPatches(db, { defName, packageId, opClass, limit })),
+    ({ defName, packageId, opClass, unresolvedOnly, limit }) =>
+      withReadDb(db => searchPatches(db, { defName, packageId, opClass, unresolvedOnly, limit })),
   )
 
   // tool: search harmony patches

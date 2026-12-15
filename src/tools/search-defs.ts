@@ -1,11 +1,14 @@
 import type { Database } from 'bun:sqlite'
 import { z } from 'zod'
 import { textResponse } from '../utils/mcp-response'
+import { patchWarning } from './search-patches'
+import { unresolvedPatchCount } from '../repositories/patches-repo'
 import { searchDefRows } from '../repositories/defs-repo'
 
 /** Registered as outputSchema for search_defs in server.ts. */
 export const searchDefsOutputSchema = z.object({
   total: z.number(),
+  unresolvedPatchCount: z.number().optional(),
   results: z.array(
     z.object({
       defName: z.string(),
@@ -29,11 +32,13 @@ export function searchDefs(
 ): ReturnType<typeof textResponse> & { structuredContent: SearchDefsStructured } {
   const results = searchDefRows(db, query, defType, mod, limit, dup)
   const total = results[0]?.total ?? 0
+  const count = dup === 'effective' ? unresolvedPatchCount(db) : 0
 
   // every success result must carry structuredContent once an outputSchema is
   // registered — the SDK validates it before the result leaves the server
   const structuredContent: SearchDefsStructured = {
     total,
+    ...(dup === 'effective' && { unresolvedPatchCount: count }),
     results: results.map(({ defName, defType, label, packageId, versions }) => ({
       defName,
       defType,
@@ -49,7 +54,7 @@ export function searchDefs(
       .join(', ')
     return {
       ...textResponse(
-        `No defs matched "${query}"${filters ? ` (${filters})` : ''}\n` +
+        patchWarning(count) + `No defs matched "${query}"${filters ? ` (${filters})` : ''}\n` +
           `defType is the literal XML tag (e.g. 'AlienRace.ThingDef_AlienRace'); for an exact name try find_refs.`,
       ),
       structuredContent,
@@ -69,5 +74,5 @@ export function searchDefs(
     finalOutput += '\n(Tip: Increase `limit` or refine query.)'
   }
 
-  return { ...textResponse(finalOutput), structuredContent }
+  return { ...textResponse(patchWarning(count) + finalOutput), structuredContent }
 }

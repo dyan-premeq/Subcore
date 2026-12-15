@@ -4,7 +4,8 @@ import { textResponse } from '../utils/mcp-response'
 import { PathSandbox } from '../utils/path-sandbox'
 import { findFilesContaining } from '../repositories/source-fts-repo'
 import { getDefDetailsRows } from '../repositories/defs-repo'
-import { searchPatchOps } from '../repositories/patches-repo'
+import { patchResultSchema, patchLine, patchResult, patchWarning } from './search-patches'
+import { searchPatchOps, unresolvedPatchCount } from '../repositories/patches-repo'
 import { searchHarmonyPatches, type HarmonySearchRow } from '../repositories/harmony-repo'
 
 /** Per-group display cap; the rest collapses into a search_source hint. */
@@ -23,17 +24,8 @@ export const findRefsOutputSchema = z.object({
       effective: z.boolean(),
     }),
   ),
-  patches: z.array(
-    z.object({
-      packageId: z.string(),
-      filePath: z.string(),
-      seq: z.number(),
-      opClass: z.string(),
-      xpath: z.string().nullable(),
-      targetDefs: z.array(z.string()),
-      status: z.string(),
-    }),
-  ),
+  patches: z.array(patchResultSchema),
+  unresolvedPatchCount: z.number(),
   harmony: z.array(
     z.object({
       packageId: z.string().nullable(),
@@ -82,13 +74,15 @@ export async function findRefs(
   name: string,
 ): Promise<ReturnType<typeof textResponse> & { structuredContent: FindRefsStructured }> {
   const defs = queryDefs(db, name)
-  const patches = queryPatches(db, name)
+  const patches = searchPatchOps(db, { defName: name }, MAX_DB_ROWS).map(patchResult)
+  const count = unresolvedPatchCount(db)
   const harmony = queryHarmony(db, name)
   const sourceGroups = await querySource(db, sandbox, name)
 
   const structuredContent: FindRefsStructured = {
     defs,
     patches,
+    unresolvedPatchCount: count,
     harmony,
     sourceGroups: sourceGroups.map(({ group, ...rest }) => rest),
   }
@@ -100,7 +94,7 @@ export async function findRefs(
     sourceGroups.length === 0
   ) {
     return {
-      ...textResponse(`No references to "${name}" found in any layer.`),
+      ...textResponse(patchWarning(count) + `No indexed references to "${name}" found in any layer.`),
       structuredContent,
     }
   }
@@ -132,7 +126,7 @@ export async function findRefs(
   }
 
   if (patches.length > 0) {
-    sections.push(renderPatches(patches))
+    sections.push(['XML patch operations:', ...patches.map(patchLine)].join('\n'))
   }
 
   if (harmony.length > 0) {
@@ -140,7 +134,7 @@ export async function findRefs(
   }
 
   return {
-    ...textResponse(sections.join('\n\n')),
+    ...textResponse(patchWarning(count) + sections.join('\n\n')),
     structuredContent,
   }
 }
@@ -309,32 +303,6 @@ function queryDefs(db: Database, name: string): FindRefsStructured['defs'] {
 function renderDefs(defs: FindRefsStructured['defs']): string {
   const lines = defs.map(def => '  [' + def.defType + '] ' + def.packageId + ' — ' + def.filePath)
   return ['Def definitions:', ...lines].join('\n')
-}
-
-// #endregion
-
-// #region quadrant 3: XML patch operations
-
-function queryPatches(db: Database, name: string): FindRefsStructured['patches'] {
-  return searchPatchOps(db, { defName: name }, MAX_DB_ROWS).map(row => ({
-    packageId: row.packageId,
-    filePath: row.filePath,
-    seq: row.seq,
-    opClass: row.opClass,
-    xpath: row.xpath,
-    targetDefs: JSON.parse(row.targetDefs) as string[],
-    status: row.status,
-  }))
-}
-
-function renderPatches(patches: FindRefsStructured['patches']): string {
-  const lines = patches.map(patch => {
-    const xpath = patch.xpath ? ` ${patch.xpath}` : ''
-    const targets =
-      patch.targetDefs.length > 0 ? ` → ${patch.targetDefs.join(', ')}` : ''
-    return `  [${patch.packageId}] ${patch.filePath} #${patch.seq} ${patch.opClass} (${patch.status})${xpath}${targets}`
-  })
-  return ['XML patch operations:', ...lines].join('\n')
 }
 
 // #endregion

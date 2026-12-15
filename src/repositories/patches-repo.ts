@@ -2,14 +2,21 @@ import type { Database } from 'bun:sqlite'
 import type { SqlNamedParams } from '../types'
 import type { PatchOpRecord } from '../utils/patch-evaluator'
 
-// #region patch_ops
+const UNRESOLVED = "p.status IN ('unsupported-custom', 'error')"
+
+export function unresolvedPatchCount(db: Database): number {
+  return db.query<{ n: number }, []>(
+    'SELECT COUNT(*) AS n FROM patch_ops p WHERE ' + UNRESOLVED,
+  ).get()!.n
+}
+
 
 export type PatchOpInsertRow = Omit<PatchOpRecord, 'loadOrder'>
 
 export function replacePatchOps(db: Database, rows: PatchOpInsertRow[]): void {
   const insert = db.prepare(`
-    INSERT INTO patch_ops (modId, filePath, seq, opClass, xpath, targetDefs, status)
-    VALUES ($modId, $filePath, $seq, $opClass, $xpath, $targetDefs, $status)
+    INSERT INTO patch_ops (modId, filePath, seq, opClass, xpath, targetDefs, possibleDefs, status)
+    VALUES ($modId, $filePath, $seq, $opClass, $xpath, $targetDefs, $possibleDefs, $status)
   `)
 
   const insertTarget = db.prepare('INSERT INTO patch_op_targets (defName, patchId) VALUES (?, ?)')
@@ -24,9 +31,10 @@ export function replacePatchOps(db: Database, rows: PatchOpInsertRow[]): void {
         $opClass: row.opClass,
         $xpath: row.xpath,
         $targetDefs: JSON.stringify(row.targetDefs),
+        $possibleDefs: JSON.stringify(row.possibleDefs ?? []),
         $status: row.status,
       })
-      for (const name of new Set(row.targetDefs)) insertTarget.run(name, lastInsertRowid)
+      for (const name of new Set([...row.targetDefs, ...(row.possibleDefs ?? [])])) insertTarget.run(name, lastInsertRowid)
     }
   })(rows)
 }
@@ -40,22 +48,24 @@ export interface PatchOpSearchRow {
   opClass: string
   xpath: string | null
   targetDefs: string
+  possibleDefs: string
   status: string
   total: number
 }
 
 /**
- * Reverse lookup over evaluated patches: which mod's which file and operation
+ * Reverse lookup over applied targets and unresolved mentions: which mod's which file and operation
  * touched a def / belongs to a mod / uses an op class. Any filter optional.
  */
 export function searchPatchOps(
   db: Database,
-  filter: { defName?: string; packageId?: string; opClass?: string },
+  filter: { defName?: string; packageId?: string; opClass?: string; unresolvedOnly?: boolean },
   limit = 50,
 ): PatchOpSearchRow[] {
   const clauses: string[] = []
   const params: SqlNamedParams = { $limit: limit }
 
+  if (filter.unresolvedOnly) clauses.push(UNRESOLVED)
   if (filter.defName) params.$defName = filter.defName
   if (filter.packageId) {
     clauses.push('m.packageId = $packageId')
@@ -72,7 +82,7 @@ export function searchPatchOps(
     .query<PatchOpSearchRow, SqlNamedParams>(
       `
       SELECT p.patchId, p.modId, m.packageId, p.filePath, p.seq, p.opClass,
-             p.xpath, p.targetDefs, p.status,
+             p.xpath, p.targetDefs, p.possibleDefs, p.status,
              COUNT(*) OVER () AS total
       FROM patch_ops p
       ${filter.defName ? 'JOIN patch_op_targets pt ON pt.patchId = p.patchId AND pt.defName = $defName' : ''}
@@ -92,5 +102,3 @@ export function countPatchOpsByStatus(db: Database): { status: string; n: number
     )
     .all({})
 }
-
-// #endregion

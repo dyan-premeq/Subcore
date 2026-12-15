@@ -72,6 +72,7 @@ CREATE TABLE IF NOT EXISTS patch_ops (
   opClass   TEXT,
   xpath     TEXT,
   targetDefs TEXT,
+  possibleDefs TEXT NOT NULL,
   status    TEXT
 );
 
