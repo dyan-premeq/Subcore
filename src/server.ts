@@ -1,6 +1,6 @@
 import { McpServer } from '@modelcontextprotocol/server'
 import { z } from 'zod'
-import { readContext, withReadContext } from './utils/db'
+import { withReadDb, withReadContext } from './utils/db'
 import { searchSource } from './tools/search-source'
 import { readFile } from './tools/read-file'
 import { listDirectory, listDirectoryOutputSchema } from './tools/list-directory'
@@ -207,7 +207,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ defName, defType, view, mod, dup }) =>
-      getDefDetails(readContext().db, defName, defType, { view, mod, dup }),
+      withReadDb(db => getDefDetails(db, defName, defType, { view, mod, dup })),
   )
 
   // tool: search defs
@@ -250,7 +250,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ query, defType, mod, limit, dup }) =>
-      searchDefs(readContext().db, query, defType, mod, limit, dup),
+      withReadDb(db => searchDefs(db, query, defType, mod, limit, dup)),
   )
 
   // tool: read csharp symbol
@@ -315,7 +315,7 @@ function registerTools(server: McpServer) {
       outputSchema: listModsOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ detail, page, packageId }) => listMods(readContext().db, { detail, page, packageId }),
+    ({ detail, page, packageId }) => withReadDb(db => listMods(db, { detail, page, packageId })),
   )
 
   // tool: search patches
@@ -354,7 +354,7 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ defName, packageId, opClass, limit }) =>
-      searchPatches(readContext().db, { defName, packageId, opClass, limit }),
+      withReadDb(db => searchPatches(db, { defName, packageId, opClass, limit })),
   )
 
   // tool: search harmony patches
@@ -389,12 +389,12 @@ function registerTools(server: McpServer) {
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
     ({ targetType, targetMethod, mod, limit }) =>
-      searchHarmony(readContext().db, {
+      withReadDb(db => searchHarmony(db, {
         targetType,
         targetMethod,
         packageId: mod,
         limit,
-      }),
+      })),
   )
 
   // tool: find refs

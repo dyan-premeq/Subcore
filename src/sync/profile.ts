@@ -5,7 +5,6 @@ import { ensureSchema, resetSchema, SCHEMA_VERSION, SCHEMA_VERSION_META_KEY } fr
 import { getMeta, setMeta } from '../repositories/meta-repo'
 import { readModSyncState, writeModSyncState } from '../repositories/mod-sync-state-repo'
 import { listProfileMods } from '../repositories/mods-repo'
-import { invalidateReadDb } from '../utils/db'
 import { findIlspycmd } from '../utils/decompile'
 import { distPath, gameRootFromEnv, workshopRootFromEnv } from '../utils/env'
 import { resolveProfileOrder } from '../utils/load-order'
@@ -112,7 +111,6 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
         if (statsRefreshed) writeModSyncState(db, states)
         setMeta(db, 'sync_state', JSON.stringify({ ...state, vanilla }))
         db.run('COMMIT')
-        invalidateReadDb()
       } else {
         verifyUnchanged()
       }
@@ -147,7 +145,6 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     setMeta(db, 'game_root', gameRoot)
     setMeta(db, 'game_version', gameVersion)
     db.run('COMMIT')
-    invalidateReadDb()
     cleanLegacyOutput(dist)
 
     const active = new Set(mods.map(mod => mod.packageId))
