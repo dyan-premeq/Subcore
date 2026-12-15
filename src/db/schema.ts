@@ -36,8 +36,7 @@ CREATE TABLE IF NOT EXISTS mod_sync_state (
   xmlFingerprint TEXT NOT NULL,
   statFingerprint TEXT NOT NULL,
   assemblyHashes TEXT NOT NULL,
-  decompileWarnings TEXT NOT NULL,
-  usesHandwrittenSource INTEGER NOT NULL
+  decompileWarnings TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS defs (

@@ -103,7 +103,7 @@ export async function syncProfile(options: SyncOptions = {}): Promise<SyncResult
     const snapshot = hashValues([
       gameRoot, versionText, localModsRoot, workshopRoot, profile, ilspy, discovered,
       resolved.ordered.map(mod => mod.packageId), vanilla.xml, vanilla.source,
-      states.map(mod => [mod.packageId, mod.activeFolders, mod.fingerprint, mod.xmlFingerprint, mod.usesHandwrittenSource]),
+      states.map(mod => [mod.packageId, mod.activeFolders, mod.fingerprint, mod.xmlFingerprint]),
     ])
     if (!full && state?.snapshot === snapshot) {
       if (statsRefreshed || state.vanilla.xmlStat !== vanilla.xmlStat || state.vanilla.sourceStat !== vanilla.sourceStat) {

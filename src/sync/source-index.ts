@@ -12,11 +12,11 @@ import { analyzeCsharp } from './csharp-index'
 export interface SourceEntry {
   path: string
   text: string
-  symbols: ReturnType<typeof analyzeCsharp>
+  symbols?: ReturnType<typeof analyzeCsharp>
 }
 
-export function scanCsharpFile(path: string, text: string, vanilla: boolean): SourceEntry {
-  return { path, text, symbols: analyzeCsharp(text, vanilla) }
+export function scanCsharpFile(path: string, text: string, skipHarmony: boolean): SourceEntry {
+  return { path, text, symbols: analyzeCsharp(text, skipHarmony) }
 }
 
 /** 一个路径范围内同时撤销源码、符号、Harmony 和 FTS 记录。 */
@@ -44,9 +44,9 @@ export function sourceWriter(db: Database) {
         writeText(entry.path, entry.text)
       }
       replaceCsharpIndex(db, entries.flatMap(({ path: filePath, symbols }) =>
-        symbols.types.map(row => ({ ...row, filePath, modId }))))
+        symbols?.types.map(row => ({ ...row, filePath, modId })) ?? []))
       replaceHarmonyPatches(db, entries.flatMap(({ path: filePath, symbols }) =>
-        symbols.patches.map(row => ({ ...row, filePath, modId }))))
+        symbols?.patches.map(row => ({ ...row, filePath, modId })) ?? []))
     },
   }
 }

@@ -52,8 +52,10 @@ Verification & data boundaries:
   (missing, incompatible, cycles, version mismatch) already appear in
   list_mods warnings -- do not re-derive them.
 - The patched view is a static evaluation, not the running game; it reports
-  unsupported operations. Harmony results marked dynamic are runtime-resolved
-  and need reading the mod source.`
+  unsupported operations.
+- For mods shipping DLLs, read_csharp_symbol and search_harmony use decompiled code.
+  Bundled source is searchable separately. Check list_mods warnings for missing assemblies.
+  Harmony targets marked dynamic need source inspection.`
 
 export function createServer() {
   const server = new McpServer({ name, version }, { instructions })
@@ -259,7 +261,7 @@ function registerTools(server: McpServer) {
     {
       title: 'Read C# symbol',
       description:
-        'Read the source of a known C# type or method by name, without knowing its file path. Resolves across vanilla source and decompiled mod assemblies.',
+        'Read the source of a known C# type or method by name, without knowing its file path. Uses decompiled DLLs for mods that ship assemblies. Search bundled source with search_source.',
       inputSchema: z.strictObject({
         symbol: z
           .string()
@@ -363,7 +365,7 @@ function registerTools(server: McpServer) {
     {
       title: 'Search Harmony patches',
       description:
-        '"Which mod hooks, patches or overrides this vanilla C# method?" Reverse-lookup of Harmony patches by target type or method. Never hand-grep for HarmonyPatch attributes, use this. Static parse of mod C# and decompiled assemblies; runtime-resolved targets are marked dynamic and need the mod source read.',
+        '"Which mod hooks, patches or overrides this vanilla C# method?" Reverse-lookup of Harmony patches by target type or method. Static parse of decompiled mod assemblies; runtime-resolved targets are marked dynamic and need the mod source read.',
       inputSchema: z.strictObject({
         targetType: z
           .string()

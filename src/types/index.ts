@@ -92,7 +92,6 @@ export interface ModSyncState {
   statFingerprint: string
   assemblyHashes: Record<string, string>
   decompileWarnings: string[]
-  usesHandwrittenSource: boolean
 }
 
 export interface SyncMod extends ModInfo {

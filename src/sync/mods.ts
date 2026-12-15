@@ -50,16 +50,19 @@ export function prepareMods(resolved: ResolvedLoadOrder, known: Map<string, ModS
       sync = {
         packageId: mod.packageId, rootPath: mod.rootPath, activeFolders, statFingerprint,
         effectiveFiles: files.effective, shadowedFiles: files.shadowed,
-        ...fingerprints, usesHandwrittenSource: sourcePaths.length > 0,
+        ...fingerprints,
         decompileWarnings: old?.decompileWarnings ?? [],
       }
-      if (!sameSelection || old.fingerprint !== sync.fingerprint || old.xmlFingerprint !== sync.xmlFingerprint ||
-          old.usesHandwrittenSource !== sync.usesHandwrittenSource) {
+      if (!sameSelection || old.fingerprint !== sync.fingerprint || old.xmlFingerprint !== sync.xmlFingerprint) {
         changed.push(next)
+        // Bundled source stays searchable. Only the shipped assemblies describe executable code.
+        const hasDll = assemblyDirs(sync, next.assetPath).size > 0
         handwritten.set(mod.packageId, sourcePaths.flatMap(path => {
           const bytes = buffers.get(pathKey(path)) ?? readFileSync(join(mod.rootPath, path))
           if (bytes.subarray(0, 8192).includes(0)) return []
-          return [scanCsharpFile(`${next.assetPath}/${path}`, bytes.toString('utf8'), false)]
+          const filePath = next.assetPath + '/' + path
+          const text = bytes.toString('utf8')
+          return [hasDll ? { path: filePath, text } : scanCsharpFile(filePath, text, true)]
         }))
       }
     }
@@ -72,7 +75,7 @@ export function prepareMods(resolved: ResolvedLoadOrder, known: Map<string, ModS
 }
 
 function assemblyDirs(state: ModSyncState | undefined, assetPath: string): Map<string, string> {
-  if (!state || state.usesHandwrittenSource) return new Map()
+  if (!state) return new Map()
   const assemblies = Object.keys(state.assemblyHashes)
   const names = resolveAssemblyOutputNames(assemblies)
   return new Map(assemblies.filter(path => !HARMONY_LIBRARIES.has(basename(path).toLowerCase()))

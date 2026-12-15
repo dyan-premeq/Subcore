@@ -34,10 +34,10 @@ function extractTypeDeclarations(content: string): Omit<CsharpInsertRow, 'filePa
   return rows
 }
 
-export function analyzeCsharp(content: string, vanilla: boolean) {
+export function analyzeCsharp(content: string, skipHarmony: boolean) {
   return {
     types: extractTypeDeclarations(content),
-    patches: !vanilla && /Harmony|\.\s*Patch(?:All)?\s*\(/.test(content)
+    patches: !skipHarmony && /Harmony|\.\s*Patch(?:All)?\s*\(/.test(content)
       ? extractHarmonyPatches(content)
       : [],
   }
