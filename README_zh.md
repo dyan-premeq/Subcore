@@ -6,24 +6,47 @@
 
 Subcore 是一个给 RimWorld Mod 开发用的 MCP Server，基于 [**realloon/RimSage**](https://github.com/realloon/RimSage) 改写，重点适配了装有大量 Mod 的环境。
 
-它会在本地还原 RimWorld 的加载流程——解析 `LoadFolders.xml`、按加载顺序跑完 XML `PatchOperation` 再做 `XmlInheritance` 继承、反编译并索引 C# 程序集和 Harmony 补丁。接上 AI 编程助手后，模型可以直接查“游戏里最终生效的 Def 和代码是什么”，不用靠猜，也不用对着几万个文件盲搜。
+Subcore 按加载顺序解析 `LoadFolders.xml`、执行支持的 XML 补丁、展开继承，并索引 C# 和 Harmony。AI 可以离线查阅上次同步的 XML 和源码。
+
+---
+
+## 能做什么？
+
+- **不开游戏、专治百 Mod 叠罗汉**：改完 XML Patch 或排查整合包冲突时，不用每次花五分钟重启游戏；哪怕整合包崩得进不去主菜单，照样能离线查依赖警告和补丁覆盖链。
+- **不仅看“最终长啥样”，还能查“是谁干的”**：一个 Server 串起 **XML 定义 ↔ XML Patch ↔ C# 类/方法 ↔ Harmony 钩子** 四层。不仅能看到数值和逻辑，还能看到是哪个 Mod 最终决定了它。
+- **不污染目录**：所有快照、zstd 压缩源码与 FTS5 索引收敛在单个 `dist/index.db`，不动游戏和创意工坊目录一分一毫。
+- **静态重建，显式标出边界**：离线重建无法等价于游戏运行时（如自定义 C# `PatchOperation`、运行时改写 Def 或动态反射 Harmony）。遇到这类情况不会静默忽略或猜测，而是显式标记为未解析或 `dynamic`，引导 AI 去读对应源码。
+- **与其他工具互补**：离线静态查阅与补丁冲突溯源用 Subcore；需要运行时 Def 最终态快照可配合 [kearril/RimSearcher](https://github.com/kearril/RimSearcher)；需要进游戏实机点 UI / 自动化测试可配合 [pardeike/RimBridgeServer](https://github.com/pardeike/RimBridgeServer)。
 
 ---
 
 ## 快速开始
 
+> **交给 AI 助手自动安装**：如果你在使用带终端权限的编码助手（Claude Code、Cursor、Codex、Antigravity 等），可以直接把下面这句话发给它，由它代为检查环境、克隆安装、执行首次同步并写入客户端 MCP 配置：
+>
+> ```text
+> 请参考 https://github.com/dyan-premeq/Subcore 的 README，帮我在本地克隆安装 Subcore、执行首次同步（bun run sync），并把它注册到当前客户端的全局 MCP 配置中。
+> ```
+
 ### 1. 环境准备
 
 - [Bun](https://bun.com/)（内置 SQLite 3.43+，需要支持 [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables)）
 - [ripgrep](https://github.com/BurntSushi/ripgrep)（确保 `rg` 在 `PATH` 中）
-- 反编译 DLL 用（可选，支持 RimWorld 1.6 与 1.7 目录结构）：[ilspycmd](https://github.com/icsharpcode/ILSpy)（通过下述 `dotnet tool` 全局安装需要本机具备 `.NET` 运行时；也可直接把独立可执行文件放在 `bin/ilspycmd.exe`（Windows）或 `bin/ilspycmd`（Linux/macOS））。未安装时依然可以正常同步和排查 XML Def 与补丁冲突，只是跳过 C#/Harmony 程序集反编译并给出警告：
+  Windows 可通过 `winget` 一键安装上述两项（安装后重开终端以刷新 `PATH`）：
+  ```powershell
+  winget install Oven-sh.Bun BurntSushi.ripgrep.MSVC
+  ```
+- 反编译 DLL 用（可选）：[ilspycmd](https://github.com/icsharpcode/ILSpy)（通过下述 `dotnet tool` 全局安装需要本机具备 `.NET` 运行时；也可直接把独立可执行文件放在 `bin/ilspycmd.exe`（Windows）或 `bin/ilspycmd`（Linux/macOS））。
   ```sh
   dotnet tool install -g ilspycmd
   ```
+  未安装时依然可以正常同步和排查 XML Def 与补丁冲突，只是跳过 C#/Harmony 程序集反编译并给出警告。
 
-### 2. 安装依赖
+### 2. 克隆与安装依赖
 
 ```sh
+git clone https://github.com/dyan-premeq/Subcore.git
+cd Subcore
 bun install
 ```
 
@@ -41,7 +64,7 @@ bun run sync
 bun run sync "/path/to/RimWorld"
 ```
 
-> **存储**：`dist/index.db` 保存索引、同步元数据和压缩后的反编译源码。Subcore 就地读取游戏和 Mod 文件，不修改这些目录。同步成功后会清理旧的 `dist/mods-manifest.json` 和 `dist/decompiled/`。
+> **存储**　`dist/index.db` 保存索引、同步元数据和压缩的 XML、手写及反编译 C#。运行 `bun run sync` 即可重建索引。同步不修改游戏和 Mod 目录。
 > 根据 [RimWorld EULA](https://rimworldgame.com/eula)，为开发 Mod 反编译游戏代码是允许的。
 
 ---
@@ -115,7 +138,13 @@ Subcore 内置了 MCP server `instructions` 和各工具的参数说明，支持
 
 ### Stdio 模式（Claude Code、Cursor、Claude Desktop、Antigravity 等）
 
-在客户端的 MCP 配置文件（如 `.mcp.json`、`.cursor/mcp.json`、`claude_desktop_config.json`）里加上：
+**Claude Code 一键全局接入：**
+
+```sh
+claude mcp add --scope user subcore -- bun run /path/to/Subcore/src/stdio.ts
+```
+
+**其他客户端**在对应的 MCP 配置文件（如 `.mcp.json`、`.cursor/mcp.json`、`claude_desktop_config.json`）里加上：
 
 ```json
 {
@@ -138,9 +167,6 @@ Windows 下请写双反斜杠或正斜杠路径（如 `"C:\\path\\to\\Subcore\\s
 bun run start:http
 # 提供 /mcp（Streamable HTTP）和 /health 接口
 ```
-
-服务只绑定 `127.0.0.1`，且 `/mcp` 会拒绝 `Host` 或 `Origin` 头不是 localhost 的请求（防 DNS rebinding）。
-
 然后把客户端指向这个地址：
 
 ```json
@@ -171,15 +197,18 @@ bun run start:http
 
 ### 查 Patch 和 Harmony
 
-- **`search_patches`** — 反查 XML `PatchOperation`，支持按操作选中或新增的 `defName`、来源 Mod（`packageId`）或操作类（如 `PatchOperationReplace`）过滤。
+- **`search_patches`** 可按 `defName`、`packageId` 或 `opClass` 查询。单独使用 `unresolvedOnly: true` 可列出不支持的自定义操作和求值错误，包括无法定位目标的操作。
+- **补丁覆盖范围**　`unresolvedPatchCount` 统计整个配置中未求值的操作。`possibleDefs` 和 `get_def_details` 的 `possiblePatches` 根据操作及其嵌套 XML 中的 `<defName>` 和 XPath 的 `defName = "..."` 提取线索。这些线索不计入 `patchedBy`。动态目标可能没有线索，需查对应的补丁文件、设置和 C#。
 - **`search_harmony`** — 反查 Harmony 补丁，支持按目标类 `targetType`、目标方法 `targetMethod` 或来源 `mod` 过滤。基于静态解析；运行时动态拼目标的补丁会标成 `dynamic`，需要再去读对应源码。
 
 ### 看 C# 和源码文件
 
 - **`read_csharp_symbol`**：按类型名或成员名读 C# 源码，例如 `RimWorld.FoodUtility` 和 `QuestUtility.IsQuestLodger`。指定命名空间时必须精确匹配。长类型会标出折叠行号，长成员会给出 `read_file` 的续读行号。
-- **`search_source`**：按 `scope`（`all`、`vanilla`、`mods` 或单个 `packageId`）和 `file_pattern` 搜索。默认 `loaded_only: true`，只查已加载的文件。能用 FTS5 缩小范围时先查索引，否则用 `ripgrep` 扫描磁盘文件，并扫描 SQLite 中的反编译源码。
+- **`search_source`** 按 `scope` 和 `file_pattern` 搜索。能用 FTS5 时先缩小候选范围，其余正则直接扫描快照。
 - **`read_file`**：按虚拟路径和行号读取文件。
-- **`list_directory`**：列出虚拟目录中的文件和子目录。
+- **`list_directory`** 列出虚拟目录中的文件和子目录。
+
+`search_source`、`read_file` 和 `list_directory` 默认只查快照。传 `loaded_only: false` 可查看当前磁盘上的文件，包括翻译和未激活的版本目录。此模式不包含库内反编译文件，搜索使用 `ripgrep`。
 
 ### Profile 与索引管理
 
@@ -195,7 +224,7 @@ bun run start:http
 ### 增量同步
 
 1. **指纹**：只检查根目录和激活目录中的元数据、XML、C# 源码和 DLL。先比较文件时间戳和大小，再决定是否读取文件内容。`Languages/` 和未激活的版本目录不计入指纹。
-2. **C# 源码**：Mod 的 `Source/` 下有激活的 `.cs` 文件时，跳过 DLL 反编译。否则在临时目录调用 `ilspycmd -p`，每个结果只读取一次，用于建索引和压缩入库。
+2. **C# 源码**　同步会反编译选中的 Mod 程序集，跳过 Harmony 框架库。存在待反编译 DLL 时，符号和 Harmony 记录取自反编译结果，随附源码可供全文搜索和阅读。无此类 DLL 时，手写源码仍提供类型索引。反编译缺失请查看 `list_mods` 警告。
 3. **XML**：激活的 `Defs/` 和 `Patches/` 有独立指纹。参与 XML 加载的包调整顺序或已记录的加载条件改变时，也会重算。原始 XML 压缩入库，内容相同的最终 XML 复用原文。
 4. **SQLite**：准备和反编译阶段不持有数据库写锁。同步在一个事务（`BEGIN IMMEDIATE`）内提交新索引。
 
@@ -203,7 +232,7 @@ bun run start:http
 
 1. **加载顺序**：既支持按 `About.xml` 的 `loadAfter` / `loadBefore` / 依赖自动拓扑排序，也支持 `autoOrder: false` 原样照搬玩家顺序。
 2. **先 Patch 后继承**：和 RimWorld 的 `LoadedModManager` 一致，先在原始 Def 树上按顺序跑完 `PatchOperation`，再做 `XmlInheritance` 继承展开。两个阶段共用同一份 `libxml2-wasm` DOM，中间不经过 JSON 转换。
-3. 构建 XML 索引时，Subcore 读取每个 Def 文件一次，记录原文并构建补丁使用的 XML 树。补丁与继承完成后，索引按 `(defType, defName)` 保存最终定义，并记录其**来源文件和修改它的 Mod**。
+3. XML 求值读取和全文索引相同的快照内容。结果按 `(defType, defName)` 保存，记录来源文件和已确认的修改者。`defType` 是 XML 标签，运行时实例的 `Class` 可能不同。
 
 ---
 
@@ -224,12 +253,14 @@ bun run regression:patches --workshop
 
 Subcore 仅用于 RimWorld Mod 开发、兼容性排查和调试。
 
+本项目与 Ludeon Studios 无任何官方从属或商业合作关系。RimWorld 是 Ludeon Studios 的注册商标。
+
 虽然根据 [RimWorld EULA](https://rimworldgame.com/eula)，为开发 Mod 反编译游戏本体是允许的，但第三方 Mod 仍受各自作者的协议和版权保护。**请勿使用本工具去逆向分析、反编译或提取作者选择闭源保护的 Mod。**
 
 本工具仅作为本地开发辅助提供，具体使用方式及后果由使用者自行承担。因使用本工具引发的任何版权、协议或其他纠纷，作者概不负责。
 
 ## 开源协议
 
-Subcore 整体采用 [GNU General Public License v3.0](./LICENSE)（`GPL-3.0-only`）开源。
+Subcore 采用 [GNU General Public License v3.0](./LICENSE)（`GPL-3.0-only`）开源。
 
 项目包含源自 [**realloon/RimSage**](https://github.com/realloon/RimSage)（MIT 协议）的代码，原始版权与许可声明保留在 [THIRD_PARTY_LICENSES.md](./THIRD_PARTY_LICENSES.md)。
