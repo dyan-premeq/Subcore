@@ -1,7 +1,25 @@
 import type { Database } from 'bun:sqlite'
 import type { SqlNamedParams } from '../types'
+import { decompressText } from '../utils/compress'
 
-/** Vocab expansion cap: beyond this the MATCH expression gets unwieldy, caller falls back to rg. */
+export function sourceText(db: Database, path: string): string {
+  const row = db.query<{ content: Uint8Array }, [string]>(
+    'SELECT content FROM source_files WHERE path = ?',
+  ).get(path)
+  if (!row) throw Object.assign(new Error('File not in snapshot: ' + path), { code: 'ENOENT' })
+  return decompressText(row.content)
+}
+
+export function sourcePaths(db: Database, prefix = ''): string[] {
+  if (!prefix) return db.query<{ path: string }, []>('SELECT path FROM source_files ORDER BY path')
+    .all().map(row => row.path)
+  // Sync inserts vanilla files in load order. Keep that order when reconstructing the XML tree.
+  return db.query<{ path: string }, [string, string]>(
+    'SELECT path FROM source_files WHERE path >= ? AND path < ? ORDER BY id',
+  ).all(prefix + '/', prefix + '0').map(row => row.path)
+}
+
+/** Vocab expansion cap: beyond this the MATCH expression gets unwieldy, caller scans the snapshot. */
 export const MAX_EXPANDED_TERMS = 500
 
 /** Files whose token set covers every identifier token of `name` (superset of rg \b hits). */

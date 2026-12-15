@@ -14,9 +14,10 @@ export async function listDirectory(
   sandbox: PathSandbox,
   path: string = '',
   limit: number = 100,
+  loadedOnly = true,
 ) {
   try {
-    const files = await sandbox.listVirtualDir(path)
+    const files = await sandbox.listVirtualDir(path, loadedOnly)
     const total = files.length
     const entries = files.slice(0, limit)
 
@@ -36,11 +37,6 @@ export async function listDirectory(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
-      if (!sandbox.hasSourceRoots) {
-        throw new Error(
-          'Subcore source mounts not found. Call the "sync_profile" tool or run "bun run sync" first.',
-        )
-      }
       throw new Error(`Directory not found: ${path || '/'}`)
     }
     if (fsError.code === 'ENOTDIR') {

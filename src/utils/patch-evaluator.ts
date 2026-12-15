@@ -6,7 +6,6 @@ import {
   XmlText,
   XmlTreeNode,
 } from 'libxml2-wasm'
-import { readFile } from 'node:fs/promises'
 import type { AssetFileRef } from './asset-scan'
 import {
   childElement,
@@ -134,7 +133,7 @@ export class PatchEvaluator {
     onFile?: (ref: AssetFileRef, defs: XmlElement[], root: XmlElement) => void,
   ): Promise<void> {
     for (const ref of files) {
-      const fileDoc = await this.parseXmlDoc(ref, 'Defs')
+      const fileDoc = this.parseXmlDoc(ref, 'Defs')
       if (!fileDoc) continue
       try {
         const { modId, loadOrder, filePath } = ref
@@ -162,7 +161,7 @@ export class PatchEvaluator {
    */
   async applyPatches(files: AssetFileRef[]): Promise<void> {
     for (const ref of files) {
-      const fileDoc = await this.parseXmlDoc(ref, 'Patch')
+      const fileDoc = this.parseXmlDoc(ref, 'Patch')
       if (!fileDoc) continue
       try {
         if (this.options.onMayRequire) this.collectListMayRequires(fileDoc.root)
@@ -187,7 +186,7 @@ export class PatchEvaluator {
    */
   async collectPatchMetadata(files: AssetFileRef[]): Promise<void> {
     for (const ref of files) {
-      const fileDoc = await this.parseXmlDoc(ref, 'Patch')
+      const fileDoc = this.parseXmlDoc(ref, 'Patch')
       if (!fileDoc) continue
       try {
         for (const opEl of childElements(fileDoc.root)) {
@@ -784,10 +783,10 @@ export class PatchEvaluator {
     return value
   }
 
-  private async parseXmlDoc(ref: AssetFileRef, expectedRoot: string): Promise<XmlDocument | null> {
+  private parseXmlDoc(ref: AssetFileRef, expectedRoot: string): XmlDocument | null {
     let text: string
     try {
-      text = await readFile(ref.absPath, 'utf8')
+      text = ref.read()
     } catch (error) {
       console.warn(`[patch-evaluator] cannot read ${ref.filePath}: ${error}`)
       return null

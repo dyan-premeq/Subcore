@@ -15,7 +15,7 @@
 
 import { Database } from 'bun:sqlite'
 import { Glob } from 'bun'
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { join, sep } from 'node:path'
 import { gameRootFromEnv, indexDbPath, workshopRootFromEnv } from '../utils/env'
 import { discoverGameRoot, inferWorkshopRoot } from '../utils/mod-discovery'
@@ -57,7 +57,7 @@ async function reportWorkshopCorpus(): Promise<void> {
       for await (const relativePath of glob.scan({ cwd: root.dir, onlyFiles: true })) {
         if (relativePath.split(sep).some(part => part.startsWith('.'))) continue
         await evaluator.collectPatchMetadata([
-          { absPath: join(root.dir, relativePath), filePath: `${root.label}/${relativePath}`, modId: 0, loadOrder: 0 },
+          { read: () => readFileSync(join(root.dir, relativePath), 'utf8'), filePath: `${root.label}/${relativePath}`, modId: 0, loadOrder: 0 },
         ])
         rootFiles++
       }

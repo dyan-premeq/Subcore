@@ -177,13 +177,7 @@ async function querySource(
 
   const byGroup = new Map<string, SourceHit[]>()
   for (const relativePath of findFilesContaining(db, name)) {
-    let text: string
-    try {
-      text = await sandbox.readText(relativePath)
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
-      throw error
-    }
+    const text = sandbox.readText(relativePath)
     const lines = text.split(/\r?\n/)
     const tracker = relativePath.toLowerCase().endsWith('.xml') ? new XmlPathTracker() : null
     lines.forEach((text, index) => {

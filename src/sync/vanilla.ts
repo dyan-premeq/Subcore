@@ -17,7 +17,7 @@ export async function prepareVanillaSource(gameRoot: string, ilspyCmd: string | 
   const results = await Promise.allSettled(targets.map(async name => {
     const entries: SourceEntry[] = []
     const error = await decompileAssembly(ilspyCmd, join(managedDir, name + '.dll'), managedDir, (path, text) => {
-      entries.push(scanCsharpFile(`Source/${name}/${path}`, text, true, true))
+      entries.push(scanCsharpFile(`Source/${name}/${path}`, text, true))
     })
     if (error) throw new Error(`${name}: ${error}`)
     console.error(`[decompile] ${name}: ${entries.length} C# files`)

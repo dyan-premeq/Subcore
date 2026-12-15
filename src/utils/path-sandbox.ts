@@ -2,11 +2,11 @@ import { file } from 'bun'
 import type { Database } from 'bun:sqlite'
 import { existsSync } from 'node:fs'
 import { readdir, stat } from 'node:fs/promises'
-import { join, posix, resolve, sep } from 'node:path'
+import { join, resolve, sep } from 'node:path'
 import { getMeta } from '../repositories/meta-repo'
 import { listProfileMods } from '../repositories/mods-repo'
 import { compareStrings } from './compare'
-import { decompressText } from './compress'
+import { sourcePaths, sourceText } from '../repositories/source-fts-repo'
 import { escapePackageDirName } from './mod-discovery'
 
 interface ScopedRoot {
@@ -58,11 +58,9 @@ export class PathSandbox {
   readonly #byReal: readonly SandboxMount[]
 
   private readonly db: Database
-  private readonly sourceRoots: ScopedRoot[]
 
-  private constructor(db: Database, mounts: SandboxMount[], sourceRoots: ScopedRoot[]) {
+  private constructor(db: Database, mounts: SandboxMount[]) {
     this.db = db
-    this.sourceRoots = sourceRoots
     const normalized = mounts.map((m): SandboxMount => {
       const virtualPrefix = m.virtualPrefix.replaceAll('\\', '/').replace(/^\/+|\/+$/g, '')
       if (!virtualPrefix) throw new Error('SandboxMount virtualPrefix must not be empty')
@@ -81,9 +79,6 @@ export class PathSandbox {
   static fromDb(db: Database): PathSandbox {
     const gameRoot = getMeta(db, 'game_root')
     const mounts: SandboxMount[] = []
-    const sourceOwners = new Set(db.query<{ modId: number | null }, []>('SELECT DISTINCT modId FROM decompiled_files').all()
-      .map(row => row.modId))
-    const sourceRoots: ScopedRoot[] = sourceOwners.has(null) ? [{ virtualPrefix: 'Source', kind: 'vanilla' }] : []
     for (const row of listProfileMods(db)) {
       if (row.dataCategory) {
         const categoryRoot = row.rootPath || (gameRoot ? join(gameRoot, 'Data', row.dataCategory) : '')
@@ -104,60 +99,24 @@ export class PathSandbox {
         )
       } else if (row.assetPath && row.rootPath) {
         mounts.push({ virtualPrefix: row.assetPath, realDir: row.rootPath, kind: 'mod', packageId: row.packageId })
-        if (sourceOwners.has(row.modId)) {
-          sourceRoots.push({ virtualPrefix: `${row.assetPath}/Source-decompiled`, kind: 'mod', packageId: row.packageId })
-        }
       }
     }
-    return new PathSandbox(db, mounts, sourceRoots)
+    return new PathSandbox(db, mounts)
   }
 
-  get hasSourceRoots(): boolean {
-    return this.sourceRoots.length > 0 || this.#mounts.some(mount => existsSync(mount.realDir))
-  }
-
-  #sourcePath(cleaned: string, rawPath: string): string | null {
-    const root = /^(Source|Mods\/[^/]+\/Source-decompiled)(?:\/|$)/i.exec(cleaned)?.[1]
-    if (root === undefined) return null
-    const resolved = posix.normalize(cleaned)
-    if (resolved !== root && !resolved.startsWith(root + '/')) throw traversalError(rawPath)
-    const canonical = this.sourceRoots.find(m => m.virtualPrefix.toLowerCase() === root.toLowerCase())?.virtualPrefix
-    return (canonical ?? root) + resolved.slice(root.length)
-  }
-
-  decompiledPaths(scope: string): string[] {
-    const query = this.db.query<{ path: string }, [string, string]>(
-      'SELECT path FROM decompiled_files WHERE path >= ? AND path < ? ORDER BY path',
-    )
-    return scopeRoots(this.sourceRoots, scope).flatMap(({ virtualPrefix }) =>
-      query.all(virtualPrefix + '/', virtualPrefix + '0').map(row => row.path))
-  }
-
-  sourcePrefixes(scope: string): string[] {
-    return scopeRoots(this.sourceRoots, scope).map(root => root.virtualPrefix)
-  }
-
-  async readText(virtualPath: string): Promise<string> {
+  readText(virtualPath: string): string {
     const { cleaned } = this.#cleanVirtual(virtualPath)
-    const sourcePath = this.#sourcePath(cleaned, virtualPath)
-    if (sourcePath !== null) {
-      const row = this.db.query<{ content: Uint8Array }, [string]>('SELECT content FROM decompiled_files WHERE path = ?').get(sourcePath)
-      if (row) return decompressText(row.content)
-      const children = this.db.query('SELECT 1 FROM decompiled_files WHERE path >= ? AND path < ? LIMIT 1')
-        .get(sourcePath + '/', sourcePath + '0')
-      if (children) throw errnoError(`Path is a directory: ${virtualPath}`, 'EISDIR')
-      throw errnoError(`File not found: ${virtualPath}`, 'ENOENT')
-    }
+    return sourceText(this.db, cleaned)
+  }
+
+  async readDiskText(virtualPath: string): Promise<string> {
     const fullPath = this.validateAndResolve(virtualPath)
-    if ((await stat(fullPath)).isDirectory()) throw errnoError(`Path is a directory: ${virtualPath}`, 'EISDIR')
+    if ((await stat(fullPath)).isDirectory()) throw errnoError('Path is a directory: ' + virtualPath, 'EISDIR')
     return file(fullPath).text()
   }
 
   validateAndResolve(virtualPath: string): string {
     const { cleaned, segments } = this.#cleanVirtual(virtualPath)
-    if (this.#sourcePath(cleaned, virtualPath) !== null || this.#sourcePath(posix.normalize(cleaned), virtualPath) !== null) {
-      throw errnoError(`No disk path: ${virtualPath}`, 'ENOENT')
-    }
     const mount = this.#matchMount(cleaned)
     if (!mount) {
       if (segments.includes('..')) throw traversalError(virtualPath)
@@ -177,38 +136,31 @@ export class PathSandbox {
     return fullPath
   }
 
-  async listVirtualDir(virtualPath: string = ''): Promise<VirtualDirEntry[]> {
+  async listVirtualDir(virtualPath = '', loadedOnly = true): Promise<VirtualDirEntry[]> {
     const { cleaned, segments } = this.#cleanVirtual(virtualPath)
-    const sourcePath = this.#sourcePath(cleaned, virtualPath)
-    if (sourcePath !== null) {
-      const entries = this.db.query<{ path: string }, [string, string]>(
-        'SELECT path FROM decompiled_files WHERE path >= ? AND path < ? ORDER BY path',
-      ).all(sourcePath + '/', sourcePath + '0')
-      if (!entries.length) {
-        const exists = this.db.query('SELECT 1 FROM decompiled_files WHERE path = ?').get(sourcePath)
-        throw exists ? errnoError(`Path is not a directory: ${virtualPath}`, 'ENOTDIR')
-          : errnoError(`Directory not found: ${virtualPath}`, 'ENOENT')
-      }
-      return immediateChildren(sourcePath, entries.map(row => row.path))
+    if (loadedOnly) {
+      const paths = sourcePaths(this.db, cleaned)
+      if (paths.length || !cleaned) return immediateChildren(cleaned, paths)
+      const exists = this.db.query('SELECT 1 FROM source_files WHERE path = ?').get(cleaned)
+      throw exists ? errnoError('Path is not a directory: ' + virtualPath, 'ENOTDIR')
+        : errnoError('Directory not found: ' + virtualPath, 'ENOENT')
     }
     if (segments.includes('..')) {
       // Allow '..' only when it resolves cleanly inside a matched mount.
       const resolvedReal = this.validateAndResolve(virtualPath)
       const resolvedVirtual = this.toVirtualPath(resolvedReal)
       if (resolvedVirtual === null) throw traversalError(virtualPath)
-      return this.listVirtualDir(resolvedVirtual)
+      return this.listVirtualDir(resolvedVirtual, false)
     }
 
     const mount = this.#matchMount(cleaned)
     const children = this.#childMounts(cleaned)
-    const virtualChildren = immediateChildren(cleaned, this.sourceRoots.map(root => root.virtualPrefix + '/'))
-
     if (mount) {
       const realPath = this.validateAndResolve(cleaned)
       const dirents = await readdir(realPath, { withFileTypes: true })
       const byName = new Map<string, VirtualDirEntry>()
       for (const entry of dirents) {
-        if (entry.name.startsWith('.') || this.#sourcePath(`${cleaned}/${entry.name}`, virtualPath) !== null) continue
+        if (entry.name.startsWith('.')) continue
         byName.set(pathKey(entry.name), {
           name: entry.name,
           type: entry.isDirectory() ? 'directory' : 'file',
@@ -222,11 +174,10 @@ export class PathSandbox {
           byName.set(pathKey(name), { name, type: 'directory' })
         }
       }
-      for (const entry of virtualChildren) byName.set(pathKey(entry.name), entry)
       return sortEntries([...byName.values()])
     }
 
-    if (cleaned !== '' && children.length === 0 && virtualChildren.length === 0) {
+    if (cleaned !== '' && children.length === 0) {
       throw errnoError(`Directory not found: ${virtualPath || '/'}`, 'ENOENT')
     }
 
@@ -239,7 +190,6 @@ export class PathSandbox {
         byName.set(pathKey(name), { name, type: 'directory' })
       }
     }
-    for (const entry of virtualChildren) byName.set(pathKey(entry.name), entry)
     return sortEntries([...byName.values()])
   }
 
@@ -255,7 +205,7 @@ export class PathSandbox {
       if (samePath(resolved, mount.realDir)) return mount.virtualPrefix
       const offset = mount.realDir.endsWith(sep) ? mount.realDir.length : mount.realDir.length + 1
       const virtual = `${mount.virtualPrefix}/${resolved.slice(offset).replaceAll('\\', '/')}`
-      return this.#sourcePath(virtual, virtual) === null ? virtual : null
+      return virtual
     }
     return null
   }

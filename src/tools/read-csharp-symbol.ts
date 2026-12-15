@@ -45,7 +45,7 @@ export async function readCsharpSymbolImpl(
   for (const row of orderedRows) {
     let cached = fileCache.get(row.filePath)
     if (!cached) {
-      const content = await sandbox.readText(row.filePath)
+      const content = sandbox.readText(row.filePath)
       cached = {
         allLines: content.split(/\r?\n/),
         maskedLines: maskCsharp(content).split(/\r?\n/),

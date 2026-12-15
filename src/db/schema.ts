@@ -6,7 +6,7 @@
 
 import type { Database } from 'bun:sqlite'
 
-export const SCHEMA_VERSION = 12
+export const SCHEMA_VERSION = 13
 
 const DDL = `
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
@@ -39,13 +39,6 @@ CREATE TABLE IF NOT EXISTS mod_sync_state (
   decompileWarnings TEXT NOT NULL,
   usesHandwrittenSource INTEGER NOT NULL
 );
-
-CREATE TABLE IF NOT EXISTS decompiled_files (
-  path TEXT PRIMARY KEY,
-  modId INTEGER,
-  content BLOB NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_decompiled_mod ON decompiled_files(modId);
 
 CREATE TABLE IF NOT EXISTS defs (
   defName    TEXT NOT NULL,
@@ -126,7 +119,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
 );
 CREATE TABLE IF NOT EXISTS source_files (
   id   INTEGER PRIMARY KEY,   -- = source_fts rowid
-  path TEXT UNIQUE NOT NULL   -- virtual posix path (same form as csharp_index.filePath)
+  path TEXT UNIQUE NOT NULL,
+  content BLOB NOT NULL
 );
 `
 

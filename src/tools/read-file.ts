@@ -6,9 +6,11 @@ export async function readFile(
   path: string,
   startLine: number = 1,
   lineCount: number = 400,
+  loadedOnly = true,
 ) {
   try {
-    const lines = (await sandbox.readText(path)).split(/\r?\n/)
+    const text = loadedOnly ? sandbox.readText(path) : await sandbox.readDiskText(path)
+    const lines = text.split(/\r?\n/)
     const totalLines = lines.length
 
     if (startLine > totalLines) {
@@ -33,12 +35,9 @@ export async function readFile(
   } catch (error: unknown) {
     const fsError = error as NodeJS.ErrnoException
     if (fsError.code === 'ENOENT') {
-      if (!sandbox.hasSourceRoots) {
-        throw new Error(
-          'Subcore source mounts not found. Call the "sync_profile" tool or run "bun run sync" first.',
-        )
-      }
-      throw new Error(`File not found: ${path}`)
+      throw new Error(loadedOnly
+        ? 'File missing from snapshot: ' + path + '. Sync or use loaded_only=false to read the current disk.'
+        : 'File not found on disk: ' + path)
     }
     if (fsError.code === 'EISDIR') {
       throw new Error(`Path is a directory: ${path || '/'}. Use \`list_directory\` instead.`)

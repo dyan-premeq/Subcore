@@ -59,7 +59,7 @@ export function prepareMods(resolved: ResolvedLoadOrder, known: Map<string, ModS
         handwritten.set(mod.packageId, sourcePaths.flatMap(path => {
           const bytes = buffers.get(pathKey(path)) ?? readFileSync(join(mod.rootPath, path))
           if (bytes.subarray(0, 8192).includes(0)) return []
-          return [scanCsharpFile(`${next.assetPath}/${path}`, bytes.toString('utf8'), false, false)]
+          return [scanCsharpFile(`${next.assetPath}/${path}`, bytes.toString('utf8'), false)]
         }))
       }
     }
@@ -105,7 +105,7 @@ export async function prepareModDecompilation(
         deletedPrefixes.add(prefix)
         if (!ilspy) continue
         const error = await decompileAssembly(ilspy, join(mod.rootPath, dll), managedDir, (path, text) => {
-          result.push(scanCsharpFile(`${prefix}/${path}`, text, false, true))
+          result.push(scanCsharpFile(`${prefix}/${path}`, text, false))
         })
         if (error) {
           failed.push(basename(dll))

@@ -16,7 +16,7 @@ import pkg from '../package.json'
 const name = 'subcore'
 const version = pkg.version
 
-const instructions = `Subcore indexes a local RimWorld install plus a dev profile of mods. Queries read the last published index.
+const instructions = `Subcore indexes a local RimWorld install plus a dev profile of mods. Queries read the last published snapshot. Only loaded_only=false reads live disk files.
 
 Routing:
 - Know the defName -> get_def_details (default: surviving def after patches and inheritance; view=raw for authored XML)
@@ -29,7 +29,7 @@ Routing:
 - Know the C# class or method -> read_csharp_symbol (prefer over read_file on
   large .cs files)
 - "Who references / triggers / uses this def, class or method?" -> find_refs
-  (exhaustive across vanilla + mod XML, C#, XML patches, Harmony). Verify a C#
+  (indexed XML, C#, XML patches, Harmony). Verify a C#
   class or Def is actually referenced before treating it as active content.
 - "Who changed this def?" -> search_patches (filters: defName / packageId / opClass)
 - "Who hooks this C# method?" -> search_harmony (Harmony patches)
@@ -62,7 +62,10 @@ export function createServer() {
 }
 
 function registerTools(server: McpServer) {
-  // tool: search
+  const loadedOnly = z.boolean().default(true).describe(
+    'Use the published snapshot. Set false for live files on disk, including inactive folders and translations. Live mode excludes decompiled files.',
+  )
+
   server.registerTool(
     'search_source',
     {
@@ -71,7 +74,7 @@ function registerTools(server: McpServer) {
         'LAST RESORT full-text regex grep over every XML and C# file. Slow, and it cannot tell a definition from a mention. Prefer find_refs (who references X), search_defs (locate a def), search_harmony (who patches a C# method), search_patches (who patched a def), get_def_details (read one def). Use this only when none of those can express the query.',
       inputSchema: z.strictObject({
         query: z.string().describe(
-          "Regex pattern. Plain identifiers can use the source index. Other patterns scan files on disk and decompiled source in SQLite.",
+          "Regex pattern. Plain identifiers can use the source index. Other patterns scan the selected snapshot or live files.",
         ),
         file_pattern: z
           .string()
@@ -87,12 +90,7 @@ function registerTools(server: McpServer) {
           .describe(
             "Valid: 'all' (default), 'vanilla' (Defs + Patches + Source), 'mods', or a packageId (e.g. 'mehni.pickupandhaul').",
           ),
-        loaded_only: z
-          .boolean()
-          .default(true)
-          .describe(
-            'Default true: search active source and skip inactive version folders and shadowed files. Set false to search all files in the selected scope.',
-          ),
+        loaded_only: loadedOnly,
         limit: z
           .number()
           .int()
@@ -119,6 +117,7 @@ function registerTools(server: McpServer) {
       description:
         'Read one exact file by path, optionally a line range. You need the path already; use search_defs / find_refs / search_source to find it first.',
       inputSchema: z.strictObject({
+        loaded_only: loadedOnly,
         path: z
           .string()
           .describe(
@@ -141,8 +140,8 @@ function registerTools(server: McpServer) {
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ path, start_line, line_count }) =>
-      withReadContext(({ sandbox }) => readFile(sandbox, path, start_line, line_count)),
+    ({ path, start_line, line_count, loaded_only }) =>
+      withReadContext(({ sandbox }) => readFile(sandbox, path, start_line, line_count, loaded_only)),
   )
 
   // tool: list dir
@@ -153,6 +152,7 @@ function registerTools(server: McpServer) {
       description:
         'Browse one directory to see what files a mod or namespace ships. To locate content by name, use search_defs or find_refs instead.',
       inputSchema: z.strictObject({
+        loaded_only: loadedOnly,
         path: z
           .string()
           .default('')
@@ -168,7 +168,7 @@ function registerTools(server: McpServer) {
       outputSchema: listDirectoryOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
-    ({ path, limit }) => withReadContext(({ sandbox }) => listDirectory(sandbox, path, limit)),
+    ({ path, limit, loaded_only }) => withReadContext(({ sandbox }) => listDirectory(sandbox, path, limit, loaded_only)),
   )
 
   // tool：get def details

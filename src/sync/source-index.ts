@@ -12,12 +12,11 @@ import { analyzeCsharp } from './csharp-index'
 export interface SourceEntry {
   path: string
   text: string
-  compressed: Uint8Array | null
   symbols: ReturnType<typeof analyzeCsharp>
 }
 
-export function scanCsharpFile(path: string, text: string, vanilla: boolean, decompiled: boolean): SourceEntry {
-  return { path, text, compressed: decompiled ? compressText(text) : null, symbols: analyzeCsharp(text, vanilla) }
+export function scanCsharpFile(path: string, text: string, vanilla: boolean): SourceEntry {
+  return { path, text, symbols: analyzeCsharp(text, vanilla) }
 }
 
 /** 一个路径范围内同时撤销源码、符号、Harmony 和 FTS 记录。 */
@@ -29,22 +28,19 @@ export function clearSourcePrefix(db: Database, prefix: string, except?: string)
   db.run(`DELETE FROM source_files WHERE ${where('path')}`, args)
   db.run(`DELETE FROM csharp_index WHERE ${where('filePath')}`, args)
   db.run(`DELETE FROM harmony_patches WHERE ${where('filePath')}`, args)
-  if (!except) db.run('DELETE FROM decompiled_files WHERE path >= ? AND path < ?', range)
 }
 
 export function sourceWriter(db: Database) {
-  const insertFile = db.prepare('INSERT INTO source_files (path) VALUES (?)')
+  const insertFile = db.prepare('INSERT INTO source_files (path, content) VALUES (?, ?)')
   const insertFts = db.prepare('INSERT INTO source_fts (rowid, body) VALUES (?, ?)')
-  const insertDecompiled = db.prepare('INSERT INTO decompiled_files (path, modId, content) VALUES (?, ?, ?)')
   function writeText(path: string, text: string) {
-    const { lastInsertRowid } = insertFile.run(path)
+    const { lastInsertRowid } = insertFile.run(path, compressText(text))
     insertFts.run(lastInsertRowid, text)
   }
   return {
     writeText,
     writeCsharp(entries: SourceEntry[], modId: number | null) {
       for (const entry of entries) {
-        if (entry.compressed !== null) insertDecompiled.run(entry.path, modId, entry.compressed)
         writeText(entry.path, entry.text)
       }
       replaceCsharpIndex(db, entries.flatMap(({ path: filePath, symbols }) =>
@@ -76,14 +72,12 @@ function findCaseInsensitiveFile(rootDir: string, ...segments: string[]): string
 export async function indexSourceXml(
   writeText: (path: string, text: string) => void, vanilla: SyncMod[], mods: SyncMod[],
 ): Promise<void> {
-  const decoder = new TextDecoder()
   const seen = new Set<string>()
   async function add(path: string, absolute: string) {
     const key = process.platform === 'win32' ? path.toLowerCase() : path
     if (seen.has(key)) return
     seen.add(key)
-    const bytes = new Uint8Array(await file(absolute).arrayBuffer())
-    if (!bytes.subarray(0, 8192).includes(0)) writeText(path, decoder.decode(bytes))
+    writeText(path, await file(absolute).text())
   }
 
   for (const mod of vanilla) {

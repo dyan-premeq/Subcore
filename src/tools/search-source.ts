@@ -2,8 +2,8 @@ import { spawn, Glob } from 'bun'
 import type { Database } from 'bun:sqlite'
 import { existsSync } from 'node:fs'
 import { join, posix, resolve, sep } from 'node:path'
-import { getModByPackageId, listProfileMods } from '../repositories/mods-repo'
-import { findFilesContainingFragment } from '../repositories/source-fts-repo'
+import { getModByPackageId } from '../repositories/mods-repo'
+import { findFilesContainingFragment, sourcePaths } from '../repositories/source-fts-repo'
 import { textResponse } from '../utils/mcp-response'
 import { PathSandbox, type VirtualRoot } from '../utils/path-sandbox'
 
@@ -58,7 +58,6 @@ function normalizeFilePattern(
 function createVirtualFilter(
   effectivePattern: string | undefined,
   scopePrefixes: readonly string[] | null,
-  excludedFiles: ReadonlySet<string> | null,
 ): VirtualFilter {
   let glob: Glob | undefined
   let negated = false
@@ -78,7 +77,6 @@ function createVirtualFilter(
     ) {
       return false
     }
-    if (excludedFiles?.has(key)) return false
     if (glob) {
       const target = hasSlash ? virtualPath : posix.basename(virtualPath)
       const matched = glob.match(target)
@@ -108,8 +106,7 @@ export async function searchSourceImpl(
   }
 
   const scopeMounts = sandbox.resolveScopeMounts(scope)
-  const sourcePrefixes = sandbox.sourcePrefixes(scope)
-  if (scopeMounts.length === 0 && sourcePrefixes.length === 0) {
+  if (scopeMounts.length === 0 && lowerScope !== 'vanilla' && lowerScope !== 'all') {
     if (lowerScope === 'mods') {
       return {
         output: '',
@@ -139,109 +136,19 @@ export async function searchSourceImpl(
 
   const effectivePattern = normalizeFilePattern(scope, filePattern)
 
-  // source_fts indexes ONLY the active loaded corpus (no Languages/, inactive
-  // version folders, or shadowedFiles). Use the FTS5 fast path when loadedOnly
-  // is true and the query is a plain identifier (unless explicitly filtering
-  // for Languages/).
-  const includeLanguages = /languages/i.test(filePattern ?? '')
-  const loadedOnly = options.loadedOnly ?? true
-  const scopePrefixes = lowerScope === 'all'
-    ? null : [...scopeMounts.map(m => m.virtualPrefix), ...sourcePrefixes].map(pathKey)
   const result = new LineOutput()
-  if (
-    loadedOnly &&
-    /^[A-Za-z0-9_]+$/.test(query) &&
-    !includeLanguages
-  ) {
-    const candidates = findFilesContainingFragment(db, query)
-    if (candidates !== null) {
-      const matchVirtual = createVirtualFilter(effectivePattern, scopePrefixes, null)
-      await scanCandidates(sandbox, candidates, regex, matchVirtual, result)
-      return result.snapshot()
-    }
-  }
-
-  const { roots, excludedFiles } = loadedOnly
-    ? resolveLoadedRoots(db, sandbox, lowerScope, includeLanguages)
-    : {
-        roots: scopeMounts.map(m => ({ virtualPrefix: m.virtualPrefix, realDir: m.realDir })),
-        excludedFiles: null,
-      }
-
-  const narrowed = narrowRootsByPattern(sandbox, roots, effectivePattern)
-  const realPaths = deduplicateRealPaths(narrowed.map(r => r.realDir).filter(p => existsSync(p)))
-  const matchVirtual = createVirtualFilter(effectivePattern, scopePrefixes, excludedFiles)
-  if (realPaths.length) await runRg(sandbox, query, caseSensitive, effectivePattern, realPaths, matchVirtual, result)
-  if (!result.exceeded) {
-    await scanCandidates(sandbox, sandbox.decompiledPaths(scope), regex, matchVirtual, result)
+  const prefixes = scopeMounts.map(m => pathKey(m.virtualPrefix))
+  if (lowerScope === 'vanilla') prefixes.push(pathKey('Source'))
+  const matchVirtual = createVirtualFilter(effectivePattern, lowerScope === 'all' ? null : prefixes)
+  if (options.loadedOnly !== false) {
+    const candidates = /^[A-Za-z0-9_]+$/.test(query) ? findFilesContainingFragment(db, query) : null
+    scanCandidates(sandbox, candidates ?? sourcePaths(db), regex, matchVirtual, result)
+  } else {
+    const roots = narrowRootsByPattern(sandbox, scopeMounts, effectivePattern)
+    const paths = deduplicateRealPaths(roots.map(r => r.realDir).filter(p => existsSync(p)))
+    if (paths.length) await runRg(sandbox, query, caseSensitive, effectivePattern, paths, matchVirtual, result)
   }
   return result.snapshot()
-}
-
-function resolveLoadedRoots(
-  db: Database,
-  sandbox: PathSandbox,
-  lowerScope: string,
-  includeLanguages: boolean,
-): { roots: VirtualRoot[]; excludedFiles: Set<string> | null } {
-  const roots: VirtualRoot[] = []
-  const seenVirtual = new Set<string>()
-  const excluded = new Set<string>()
-
-  const addVirtual = (virtualPath: string) => {
-    const key = pathKey(virtualPath)
-    if (seenVirtual.has(key)) return
-    seenVirtual.add(key)
-    try {
-      const realDir = sandbox.validateAndResolve(virtualPath)
-      roots.push({ virtualPrefix: virtualPath, realDir })
-    } catch {
-      // Unmounted or virtual container; ignore.
-    }
-  }
-
-  if (lowerScope === 'all' || lowerScope === 'vanilla') {
-    for (const mount of sandbox.resolveScopeMounts('vanilla')) {
-      const key = pathKey(mount.virtualPrefix)
-      if (!seenVirtual.has(key)) {
-        seenVirtual.add(key)
-        roots.push({ virtualPrefix: mount.virtualPrefix, realDir: mount.realDir })
-      }
-    }
-  }
-
-  if (lowerScope !== 'vanilla') {
-    const mods = listProfileMods(db).filter(mod => mod.assetPath)
-
-    for (const mod of mods) {
-      if (
-        lowerScope !== 'all' &&
-        lowerScope !== 'mods' &&
-        mod.packageId !== lowerScope &&
-        mod.assetPath.toLowerCase() !== `mods/${lowerScope}`
-      ) {
-        continue
-      }
-      for (const item of ['About', 'LoadFolders.xml', 'Source']) {
-        addVirtual(posix.join(mod.assetPath, item))
-      }
-      const folderDirs = includeLanguages
-        ? ['Defs', 'Patches', 'Languages', 'Source']
-        : ['Defs', 'Patches', 'Source']
-      const activeFolders: string[] = JSON.parse(mod.activeFolders ?? '[]')
-      for (const folder of activeFolders) {
-        for (const dir of folderDirs) {
-          addVirtual(posix.join(mod.assetPath, folder, dir))
-        }
-      }
-      const shadowedFiles: string[] = JSON.parse(mod.shadowedFiles ?? '[]')
-      for (const shadowed of shadowedFiles) {
-        excluded.add(pathKey(`${mod.assetPath}/${shadowed}`))
-      }
-    }
-  }
-
-  return { roots, excludedFiles: excluded.size > 0 ? excluded : null }
 }
 
 function narrowRootsByPattern(
@@ -403,23 +310,17 @@ async function runRg(
  * --heading` output shape (heading line, then `N:text`, blank line between
  * files). Stops reading further files once the output passes MAX_OUTPUT_SIZE.
  */
-async function scanCandidates(
+function scanCandidates(
   sandbox: PathSandbox,
   candidates: string[],
   regex: RegExp,
   matchVirtual: VirtualFilter,
   result: LineOutput,
-): Promise<void> {
+): void {
   for (const virtualPath of candidates) {
     if (!matchVirtual(virtualPath)) continue
 
-    let text: string
-    try {
-      text = await sandbox.readText(virtualPath)
-    } catch (error: unknown) {
-      if ((error as NodeJS.ErrnoException).code === 'ENOENT') continue
-      throw error
-    }
+    const text = sandbox.readText(virtualPath)
     let lineNo = 0
     for (const line of text.split(/\r?\n/)) {
       lineNo++
