@@ -18,45 +18,26 @@ const version = pkg.version
 const instructions = `Subcore indexes a local RimWorld install plus a dev profile of mods. Queries read the last published snapshot. Only loaded_only=false reads live disk files.
 
 Routing:
-- Know the defName -> get_def_details (default: surviving def after patches and inheritance; view=raw for authored XML)
-- Looking for or listing defs -> search_defs (indexed, fast; omit query to
-  enumerate all defs for a mod and/or defType)
-- Colloquial / slang / paraphrased descriptions -> if literal keywords return 0
-  hits, stop guessing synonyms: call list_mods to spot candidate mods, then
-  search_defs with mod + defType (e.g. IncidentDef, QuestScriptDef, ThingDef,
-  HediffDef) to inspect real candidates.
-- Know the C# class or method -> read_csharp_symbol (prefer over read_file on
-  large .cs files)
-- "Who references / triggers / uses this def, class or method?" -> find_refs
-  (indexed XML, C#, XML patches, Harmony). Verify a C#
-  class or Def is actually referenced before treating it as active content.
+- Exact defName -> get_def_details (default: surviving def after patches and inheritance; view=raw for authored XML)
+- Find or list defs -> search_defs (indexed, fast; omit query to list all defs for a mod and/or defType)
+- Colloquial / slang descriptions -> if keywords return 0 hits, stop guessing synonyms: call list_mods, then search_defs with mod + defType (e.g. IncidentDef, QuestScriptDef, ThingDef, HediffDef).
+- Known C# class or method -> read_csharp_symbol (prefer over read_file; pass bare type name if unsure of namespace, and check XML/<compClass> or find_refs instead of guessing names)
+- "Who references / triggers / uses X?" -> find_refs (XML, C#, XML patches, Harmony). Verify a def/class is referenced before treating it as active.
 - "Who changed this def?" -> search_patches (filters: defName / packageId / opClass)
-- "Who hooks this C# method?" -> search_harmony (Harmony patches)
-- Any other XML/C# text -> search_source (regex, slow, last resort)
-- What is in the profile -> list_mods (overview; detail:true + page for per-mod folders/assets/warnings)
-- Refresh the index on explicit request -> sync_profile (follows RimWorld's active ModsConfig.xml by default, or subcore.profile.json when present).
-- structuredContent: sync_profile/search_defs/search_patches/search_harmony/find_refs/list_mods/list_directory/get_def_details return it; search_source/read_file/read_csharp_symbol are text-only.
+- "Who hooks this C# method?" -> search_harmony
+- Broad cross-mod queries (comparisons, rankings, or unknown mod) -> combine list_mods (note add-on mods that enable MayRequire defs) with 1-2 narrow search_source(scope="mods") scans when name lookup cannot cover all candidates, then verify top candidates via get_def_details and read_csharp_symbol.
+- Other raw XML/C# text -> search_source (regex, expensive, last resort)
+- Active profile & warnings -> list_mods (overview; detail:true + page or packageId for folders/assets/warnings)
+- Refresh index on explicit request -> sync_profile
+- Efficiency: batch independent read-only calls in parallel in one turn; stop exploring unrelated vanilla internals once you have the evidence needed.
+- structuredContent: returned by all tools except search_source, read_file, read_csharp_symbol (text-only).
 
 Verification & data boundaries:
-- Never guess runtime mechanics from XML tag or field names alone (e.g.
-  workerClass, StorytellerCompProperties_*, QuestNode_*, CompProperties_*,
-  delayTicks, minRefireDays). Use read_csharp_symbol on BOTH the mod C# class
-  and its vanilla Assembly-CSharp base/comp class to confirm exact trigger
-  conditions and behavior.
-- Prefer get_def_details and read_csharp_symbol over large read_file ranges.
-  When reading an XML slice with read_file, check the enclosing <Def> header
-  (defName) so fields are not misattributed to another def.
-- Mod dependencies / loadAfter / incompatibleWith are not indexed. Read the
-  mod's About/About.xml with read_file when asked. Dependency PROBLEMS
-  (missing, incompatible, cycles, version mismatch) already appear in
-  list_mods warnings -- do not re-derive them.
-- Patched XML is a static estimate. unresolvedPatchCount covers the whole profile.
-  possiblePatches and possibleDefs are literal mentions, never proof a patch ran.
-  Use search_patches(unresolvedOnly=true) to inspect unresolved operations, including
-  those without a known target. Verify settings and custom C# before claiming runtime values.
-- For mods shipping DLLs, read_csharp_symbol and search_harmony use decompiled code.
-  Bundled source is searchable separately. Check list_mods warnings for missing assemblies.
-  Harmony targets marked dynamic need source inspection.`
+- Never guess runtime mechanics from XML tags/fields alone (workerClass, CompProperties_*, StorytellerCompProperties_*, QuestNode_*, delayTicks, minRefireDays). Use read_csharp_symbol on BOTH the mod class and its vanilla base/comp class.
+- Prefer get_def_details and read_csharp_symbol over large read_file slices. When reading XML via read_file, check the enclosing <Def> defName.
+- Mod loadAfter/dependencies are not indexed; read About/About.xml with read_file when asked. Dependency problems already appear in list_mods warnings.
+- Patched XML is a static estimate. unresolvedPatchCount covers the whole profile; possiblePatches/possibleDefs are literal mentions, never proof a patch ran. Check search_patches(unresolvedOnly=true), settings, and C# before claiming runtime values.
+- For mods shipping DLLs, read_csharp_symbol and search_harmony use decompiled code; bundled source stays searchable via search_source. Harmony targets marked dynamic need source inspection.`
 
 export function createServer() {
   const server = new McpServer({ name, version }, { instructions })
@@ -74,7 +55,7 @@ function registerTools(server: McpServer) {
     {
       title: 'Search RimWorld source',
       description:
-        'LAST RESORT full-text regex grep over every XML and C# file. Slow, and it cannot tell a definition from a mention. Prefer find_refs (who references X), search_defs (locate a def), search_harmony (who patches a C# method), search_patches (who patched a def), get_def_details (read one def). Use this only when none of those can express the query.',
+        'Regex search over XML and C# files. Expensive and cannot tell a definition from a mention—prefer find_refs, search_defs, search_harmony, search_patches, get_def_details. Use only for 1-2 narrow cross-mod tag scans or patterns other tools cannot express.',
       inputSchema: z.strictObject({
         query: z.string().describe(
           "Regex pattern. Plain identifiers can use the source index. Other patterns scan the selected snapshot or live files.",
@@ -100,7 +81,7 @@ function registerTools(server: McpServer) {
           .min(1)
           .max(400)
           .default(400)
-          .describe('Max result lines to return; output beyond this is truncated.'),
+          .describe('Max result lines to return (1-400, default 400).'),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -118,7 +99,7 @@ function registerTools(server: McpServer) {
     {
       title: 'Read source file',
       description:
-        'Read one exact file by path, optionally a line range. You need the path already; use search_defs / find_refs / search_source to find it first.',
+        'Read one exact file or line range when you already have its path. Prefer get_def_details for defs and read_csharp_symbol for C# types/methods instead of reading large raw files.',
       inputSchema: z.strictObject({
         loaded_only: loadedOnly,
         path: z
@@ -139,7 +120,7 @@ function registerTools(server: McpServer) {
           .min(1)
           .max(2_000)
           .default(400)
-          .describe('Max lines to return.'),
+          .describe('Max lines to return (1-2000, default 400).'),
       }),
       annotations: { readOnlyHint: true, openWorldHint: false },
     },
@@ -166,7 +147,7 @@ function registerTools(server: McpServer) {
           .min(1)
           .max(500)
           .default(100)
-          .describe('Max items to return.'),
+          .describe('Max items to return (1-500, default 100).'),
       }),
       outputSchema: listDirectoryOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -241,7 +222,7 @@ function registerTools(server: McpServer) {
           .min(1)
           .max(100)
           .default(20)
-          .describe('Max results to return.'),
+          .describe('Max results to return (1-100, default 20).'),
         dup: z
           .enum(['effective', 'all'])
           .default('effective')
@@ -262,12 +243,12 @@ function registerTools(server: McpServer) {
     {
       title: 'Read C# symbol',
       description:
-        'Read the source of a known C# type or method by name, without knowing its file path. Uses decompiled DLLs for mods that ship assemblies. Search bundled source with search_source.',
+        'Read a known C# type or member by name without knowing its file path (uses decompiled DLLs when mods ship assemblies). Pass a bare type name when unsure of namespace—do not guess prefixes like RimWorld. If not found, check the exact class name in XML or use find_refs instead of guessing.',
       inputSchema: z.strictObject({
         symbol: z
           .string()
           .describe(
-            "Type name: bare ('FoodUtility'), namespace-qualified ('RimWorld.FoodUtility'), or Type.Member ('QuestUtility.IsQuestLodger' reads just that member).",
+            "Bare type ('BodyPartDef', 'FoodUtility'), exact namespace.Type ('Verse.BodyPartDef', 'RimWorld.FoodUtility'), or Type.Member ('QuestUtility.IsQuestLodger').",
           ),
         memberName: z
           .string()
@@ -356,7 +337,7 @@ function registerTools(server: McpServer) {
           .min(1)
           .max(200)
           .default(50)
-          .describe('Max results to return.'),
+          .describe('Max results to return (1-200, default 50).'),
       }),
       outputSchema: searchPatchesOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
@@ -391,7 +372,7 @@ function registerTools(server: McpServer) {
           .min(1)
           .max(200)
           .default(50)
-          .describe('Max results to return.'),
+          .describe('Max results to return (1-200, default 50).'),
       }),
       outputSchema: searchHarmonyOutputSchema,
       annotations: { readOnlyHint: true, openWorldHint: false },
