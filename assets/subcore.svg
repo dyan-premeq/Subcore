@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 560 560" width="560" height="560" role="img" aria-labelledby="title">
+  <title id="title">Subcore</title>
+  <defs>
+    <clipPath id="orb">
+      <path d="M149 211 A131 127 0 0 1 411 211
+               C411 274 365 317 291 336 V359 H269 V336
+               C195 317 149 274 149 211Z"/>
+    </clipPath>
+  </defs>
+
+  <path fill="#080807" d="M18 285 L113 168 Q135 144 158 134
+    A145 145 0 0 1 402 134 Q425 144 447 168 L542 285
+    L385 489 H291 V373 H269 V489 H175Z"/>
+
+  <path fill="#F3ECDF" d="M36 285 L136 165 C110 253 150 319 256 347 V475 H182Z
+    M524 285 L424 165 C450 253 410 319 304 347 V475 H378Z"/>
+
+  <g clip-path="url(#orb)">
+    <path fill="#E99B09" d="M149 84 H411 V359 H149Z"/>
+    <path fill="none" stroke="#694606" stroke-width="12" d="
+      M248 138 H312 L344 193 L312 248 H248 L216 193Z
+      M248 138 L216 83 M312 138 L344 83
+      M216 193 H142 M344 193 H418
+      M248 248 L216 303 H174 M216 303 L248 358
+      M312 248 L344 303 H386 M344 303 L312 358"/>
+  </g>
+</svg>
