@@ -112,7 +112,7 @@ CREATE TABLE IF NOT EXISTS harmony_patches (
 CREATE INDEX IF NOT EXISTS idx_harmony_mod ON harmony_patches(modId);
 
 -- find_refs file-level prefilter: contentless FTS5 over active corpus text files.
--- Token class (alnum + '_') mirrors rg's \b so a per-token AND is a superset of rg hits.
+-- Token class (alnum + '_') mirrors regex \b so a per-token AND is a superset of word-boundary hits.
 CREATE VIRTUAL TABLE IF NOT EXISTS source_fts USING fts5(
   body, content='', contentless_delete=1, detail=none,
   tokenize="unicode61 tokenchars '_'"

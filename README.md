@@ -1,6 +1,6 @@
 # Subcore
 
-[![MCP Server](https://badge.mcpx.dev?type=server)](https://modelcontextprotocol.io/introduction) [![bun](https://img.shields.io/badge/Bun-%23000000.svg?style=flat&logo=bun)](https://bun.com/) [![ripgrep](https://img.shields.io/badge/ripgrep-%23000000.svg?style=flat&logo=rust)](https://github.com/BurntSushi/ripgrep)
+[![MCP Server](https://badge.mcpx.dev?type=server)](https://modelcontextprotocol.io/introduction) [![bun](https://img.shields.io/badge/Bun-%23000000.svg?style=flat&logo=bun)](https://bun.com/)
 
 English | [简体中文](./README_zh.md)
 
@@ -31,10 +31,9 @@ Subcore reconstructs RimWorld's mod loading pipeline—resolving `LoadFolders.xm
 ### 1. Prerequisites
 
 - [Bun](https://bun.com/) (bundled with SQLite 3.43+ and [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables) support)
-- [ripgrep](https://github.com/BurntSushi/ripgrep) (`rg` on `PATH`)
-  On Windows, install both with `winget` (restart your terminal afterwards so `PATH` refreshes):
+  On Windows, install with `winget` (restart your terminal afterwards so `PATH` refreshes):
   ```powershell
-  winget install Oven-sh.Bun BurntSushi.ripgrep.MSVC
+  winget install Oven-sh.Bun
   ```
 - Optional, for C# assembly decompilation: [ilspycmd](https://github.com/icsharpcode/ILSpy) (requires the .NET runtime, or place a prebuilt binary at `bin/ilspycmd.exe` on Windows / `bin/ilspycmd` on Linux & macOS).
   ```sh
@@ -209,7 +208,7 @@ Subcore exposes **10 read-only query tools** and **1 explicit sync tool**.
 - **`read_file`** — Read a specific file from the game, mod, or decompiled sources by relative path and line range.
 - **`list_directory`** browses virtual directories.
 
-`search_source`, `read_file` and `list_directory` default to the published snapshot. Set `loaded_only: false` to inspect live disk files, including translations and inactive versions. This mode excludes database-only decompiled files and uses `ripgrep` for search.
+`search_source`, `read_file` and `list_directory` default to the published snapshot. Set `loaded_only: false` to inspect live disk files, including translations and inactive versions. This mode excludes database-only decompiled files and scans on-disk text files directly (skipping binary files and asset directories).
 
 ### Profile & Index Management
 

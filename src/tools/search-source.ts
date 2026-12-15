@@ -1,6 +1,6 @@
-import { spawn, Glob } from 'bun'
+import { Glob } from 'bun'
 import type { Database } from 'bun:sqlite'
-import { existsSync } from 'node:fs'
+import { existsSync, readdirSync, readFileSync } from 'node:fs'
 import { join, posix, resolve, sep } from 'node:path'
 import { getModByPackageId } from '../repositories/mods-repo'
 import { findFilesContainingFragment, sourcePaths } from '../repositories/source-fts-repo'
@@ -9,8 +9,6 @@ import { PathSandbox, type VirtualRoot } from '../utils/path-sandbox'
 
 const MAX_OUTPUT_SIZE = 100 * 1024
 const MAX_RESULT_LINES = 400
-const STDERR_CAPTURE_SIZE = 8 * 1024
-const MAX_RG_CMD_CHARS = 20_000
 const SANDBOX_ROOT_DIRS = new Set(['defs', 'patches', 'source', 'mods'])
 
 const isWin = process.platform === 'win32'
@@ -145,8 +143,7 @@ export async function searchSourceImpl(
     scanCandidates(sandbox, candidates ?? sourcePaths(db), regex, matchVirtual, result)
   } else {
     const roots = narrowRootsByPattern(sandbox, scopeMounts, effectivePattern)
-    const paths = deduplicateRealPaths(roots.map(r => r.realDir).filter(p => existsSync(p)))
-    if (paths.length) await runRg(sandbox, query, caseSensitive, effectivePattern, paths, matchVirtual, result)
+    scanDiskRoots(roots, regex, matchVirtual, result)
   }
   return result.snapshot()
 }
@@ -193,18 +190,19 @@ function narrowRootsByPattern(
   return narrowed
 }
 
-function deduplicateRealPaths(paths: string[]): string[] {
-  const unique = new Map<string, string>()
-  for (const p of paths) {
-    const resolved = resolve(p)
-    const key = pathKey(resolved)
-    if (!unique.has(key)) unique.set(key, resolved)
+function deduplicateRealRoots(roots: VirtualRoot[]): VirtualRoot[] {
+  const unique = new Map<string, VirtualRoot>()
+  for (const root of roots) {
+    if (!existsSync(root.realDir)) continue
+    const realDir = resolve(root.realDir)
+    const key = pathKey(realDir)
+    if (!unique.has(key)) unique.set(key, { virtualPrefix: root.virtualPrefix, realDir })
   }
-  const sorted = [...unique.values()].sort((a, b) => a.length - b.length)
-  const kept: string[] = []
+  const sorted = [...unique.values()].sort((a, b) => a.realDir.length - b.realDir.length)
+  const kept: VirtualRoot[] = []
   const keptPrefixes: string[] = []
   for (const candidate of sorted) {
-    const key = pathKey(candidate)
+    const key = pathKey(candidate.realDir)
     if (keptPrefixes.some(prefix => key.startsWith(prefix))) continue
     kept.push(candidate)
     keptPrefixes.push(key.endsWith(sep) ? key : key + sep)
@@ -212,103 +210,54 @@ function deduplicateRealPaths(paths: string[]): string[] {
   return kept
 }
 
-function chunkPathsForCmd(realPaths: string[]): string[][] {
-  const batches: string[][] = []
-  let current: string[] = []
-  let chars = 0
-  for (const p of realPaths) {
-    const cost = p.length + 3
-    if (current.length > 0 && chars + cost > MAX_RG_CMD_CHARS) {
-      batches.push(current)
-      current = []
-      chars = 0
-    }
-    current.push(p)
-    chars += cost
+function scanLines(
+  virtualPath: string,
+  text: string,
+  regex: RegExp,
+  result: LineOutput,
+): boolean {
+  let lineNo = 0
+  for (const line of text.split(/\r?\n/)) {
+    lineNo++
+    if (regex.test(line) && result.add(virtualPath, `${lineNo}:${line}`)) return true
   }
-  if (current.length > 0) batches.push(current)
-  return batches
+  return false
 }
 
-function rgBasenameGlobArgs(effectivePattern: string | undefined): string[] {
-  if (!effectivePattern) return []
-  if (!effectivePattern.includes('/')) return ['-g', effectivePattern]
-  if (effectivePattern.startsWith('!')) return []
-  const base = posix.basename(effectivePattern)
-  if (!base || base === '*' || base === '**') return []
-  return ['-g', base]
-}
-
-/** Full rg scan over real mount directories, rewriting headings to virtual paths. */
-async function runRg(
-  sandbox: PathSandbox,
-  query: string,
-  caseSensitive: boolean,
-  effectivePattern: string | undefined,
-  realPaths: string[],
+function scanDiskRoots(
+  roots: VirtualRoot[],
+  regex: RegExp,
   matchVirtual: VirtualFilter,
   result: LineOutput,
-): Promise<void> {
-  const baseArgs = [
-    '--with-filename',
-    '--line-number',
-    '--heading',
-    '--color',
-    'never',
-    '--no-ignore',
-    '--iglob',
-    '!**/Source/**/bin/**',
-    '--iglob',
-    '!**/Source/**/obj/**',
-    '--iglob',
-    '!**/Textures/**',
-    '--iglob',
-    '!**/Sounds/**',
-    caseSensitive ? '-s' : '-i',
-    ...rgBasenameGlobArgs(effectivePattern),
-    '-e',
-    query,
-    '--',
-  ]
-
-  for (const batch of chunkPathsForCmd(realPaths)) {
-    const rgProcess = spawn({
-      cmd: ['rg', ...baseArgs, ...batch],
-      stdout: 'pipe',
-      stderr: 'pipe',
-    })
-
-    const stdoutPromise = readRgFilteredStream(
-      rgProcess.stdout,
-      sandbox,
-      matchVirtual,
-      result,
-      () => rgProcess.kill(),
-    )
-    const stderrPromise = readStreamWithLimit(rgProcess.stderr, STDERR_CAPTURE_SIZE)
-
-    const [exitCode, , stderr] = await Promise.all([
-      rgProcess.exited,
-      stdoutPromise,
-      stderrPromise,
-    ])
-
-    if (result.exceeded) return
-
-    if (exitCode !== 0 && exitCode !== 1) {
-      const stderrText = stderr.text.trim()
-      if (stderrText.length > 0) {
-        throw new Error(`rg failed with exit code ${exitCode}: ${stderrText}`)
+): void {
+  const walk = (realDir: string, virtualDir: string, inSource: boolean): boolean => {
+    for (const entry of readdirSync(realDir, { withFileTypes: true })) {
+      if (entry.name.startsWith('.')) continue
+      const nextVirtual = `${virtualDir}/${entry.name}`
+      if (entry.isDirectory()) {
+        const lower = entry.name.toLowerCase()
+        if (lower === 'textures' || lower === 'sounds') continue
+        if (inSource && (lower === 'bin' || lower === 'obj')) continue
+        if (walk(join(realDir, entry.name), nextVirtual, inSource || lower === 'source')) return true
+        continue
       }
-      throw new Error(`rg failed with exit code ${exitCode}`)
+      if (!entry.isFile() || !matchVirtual(nextVirtual)) continue
+      const bytes = readFileSync(join(realDir, entry.name))
+      if (bytes.subarray(0, 8192).includes(0)) continue
+      if (scanLines(nextVirtual, bytes.toString('utf8'), regex, result)) return true
     }
+    return false
+  }
+
+  for (const root of deduplicateRealRoots(roots)) {
+    const inSource = /(?:^|\/)source(?:\/|$)/i.test(root.virtualPrefix)
+    if (walk(root.realDir, root.virtualPrefix, inSource)) return
   }
 }
 
 /**
- * Line-scans the FTS candidate files, reproducing rg's `--line-number
- * --heading` output shape (heading line, then `N:text`, blank line between
- * files). Stops reading further files once the output passes MAX_OUTPUT_SIZE.
+ * Line-scans the FTS candidate files in heading + `N:text` format (blank line
+ * between files). Stops reading further files once the output passes MAX_OUTPUT_SIZE.
  */
 function scanCandidates(
   sandbox: PathSandbox,
@@ -320,12 +269,7 @@ function scanCandidates(
   for (const virtualPath of candidates) {
     if (!matchVirtual(virtualPath)) continue
 
-    const text = sandbox.readText(virtualPath)
-    let lineNo = 0
-    for (const line of text.split(/\r?\n/)) {
-      lineNo++
-      if (regex.test(line) && result.add(virtualPath, `${lineNo}:${line}`)) return
-    }
+    if (scanLines(virtualPath, sandbox.readText(virtualPath), regex, result)) return
   }
 }
 
@@ -419,90 +363,3 @@ export async function searchSource(
 
   return textResponse(output)
 }
-
-// #region Stream Helpers
-async function readRgFilteredStream(
-  stream: ReadableStream<Uint8Array>,
-  sandbox: PathSandbox,
-  matchVirtual: VirtualFilter,
-  result: LineOutput,
-  onLimitReached: () => void,
-): Promise<void> {
-  const reader = stream.getReader()
-  const decoder = new TextDecoder()
-
-  let pending = ''
-  let atHeading = true
-  let heading: string | null = null
-
-  const processLine = (rawLine: string): boolean => {
-    const line = rawLine.endsWith('\r') ? rawLine.slice(0, -1) : rawLine
-    if (line === '') {
-      atHeading = true
-      heading = null
-      return false
-    }
-    if (atHeading) {
-      atHeading = false
-      const virtualPath = sandbox.toVirtualPath(line)
-      heading = virtualPath !== null && matchVirtual(virtualPath) ? virtualPath : null
-      return false
-    }
-    return heading !== null && result.add(heading, line)
-  }
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-
-    const chunk = pending + decoder.decode(value, { stream: true })
-    const lines = chunk.split('\n')
-    pending = lines.pop()!
-
-    for (const line of lines) {
-      if (processLine(line)) {
-        onLimitReached()
-        await reader.cancel()
-        return
-      }
-    }
-  }
-
-  const tail = pending + decoder.decode()
-  if (tail.length > 0 && processLine(tail)) onLimitReached()
-}
-
-async function readStreamWithLimit(
-  stream: ReadableStream<Uint8Array>,
-  maxBytes: number,
-  onLimitReached?: () => void,
-) {
-  const reader = stream.getReader()
-  const decoder = new TextDecoder()
-  let totalBytes = 0
-  let text = ''
-
-  while (true) {
-    const { done, value } = await reader.read()
-    if (done) break
-
-    const nextBytes = totalBytes + value.byteLength
-    if (nextBytes > maxBytes) {
-      const remaining = maxBytes - totalBytes
-      if (remaining > 0) {
-        text += decoder.decode(value.subarray(0, remaining), { stream: true })
-      }
-      text += decoder.decode()
-      onLimitReached?.()
-      await reader.cancel()
-      return { text, exceeded: true }
-    }
-
-    totalBytes = nextBytes
-    text += decoder.decode(value, { stream: true })
-  }
-
-  text += decoder.decode()
-  return { text, exceeded: false }
-}
-// #endregion

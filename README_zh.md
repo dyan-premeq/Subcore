@@ -1,6 +1,6 @@
 # Subcore
 
-[![MCP Server](https://badge.mcpx.dev?type=server)](https://modelcontextprotocol.io/introduction) [![bun](https://img.shields.io/badge/Bun-%23000000.svg?style=flat&logo=bun)](https://bun.com/) [![ripgrep](https://img.shields.io/badge/ripgrep-%23000000.svg?style=flat&logo=rust)](https://github.com/BurntSushi/ripgrep)
+[![MCP Server](https://badge.mcpx.dev?type=server)](https://modelcontextprotocol.io/introduction) [![bun](https://img.shields.io/badge/Bun-%23000000.svg?style=flat&logo=bun)](https://bun.com/)
 
 [English](./README.md) | 简体中文
 
@@ -31,10 +31,9 @@ Subcore 按加载顺序解析 `LoadFolders.xml`、执行支持的 XML 补丁、�
 ### 1. 环境准备
 
 - [Bun](https://bun.com/)（内置 SQLite 3.43+，需要支持 [FTS5 contentless-delete](https://www.sqlite.org/fts5.html#contentless_delete_tables)）
-- [ripgrep](https://github.com/BurntSushi/ripgrep)（确保 `rg` 在 `PATH` 中）
-  Windows 可通过 `winget` 一键安装上述两项（安装后重开终端以刷新 `PATH`）：
+  Windows 可通过 `winget` 一键安装（安装后重开终端以刷新 `PATH`）：
   ```powershell
-  winget install Oven-sh.Bun BurntSushi.ripgrep.MSVC
+  winget install Oven-sh.Bun
   ```
 - 反编译 DLL 用（可选）：[ilspycmd](https://github.com/icsharpcode/ILSpy)（通过下述 `dotnet tool` 全局安装需要本机具备 `.NET` 运行时；也可直接把独立可执行文件放在 `bin/ilspycmd.exe`（Windows）或 `bin/ilspycmd`（Linux/macOS））。
   ```sh
@@ -208,7 +207,7 @@ bun run start:http
 - **`read_file`**：按虚拟路径和行号读取文件。
 - **`list_directory`** 列出虚拟目录中的文件和子目录。
 
-`search_source`、`read_file` 和 `list_directory` 默认只查快照。传 `loaded_only: false` 可查看当前磁盘上的文件，包括翻译和未激活的版本目录。此模式不包含库内反编译文件，搜索使用 `ripgrep`。
+`search_source`、`read_file` 和 `list_directory` 默认只查快照。传 `loaded_only: false` 可查看当前磁盘上的文件，包括翻译和未激活的版本目录。此模式不包含库内反编译文件，搜索直接扫描磁盘上的文本文件（跳过二进制文件及资源目录）。
 
 ### Profile 与索引管理
 

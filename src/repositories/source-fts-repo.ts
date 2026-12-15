@@ -22,7 +22,7 @@ export function sourcePaths(db: Database, prefix = ''): string[] {
 /** Vocab expansion cap: beyond this the MATCH expression gets unwieldy, caller scans the snapshot. */
 export const MAX_EXPANDED_TERMS = 500
 
-/** Files whose token set covers every identifier token of `name` (superset of rg \b hits). */
+/** Files whose token set covers every identifier token of `name` (superset of regex \b hits). */
 export function findFilesContaining(db: Database, name: string): string[] {
   const tokens = name.split(/[^A-Za-z0-9_]+/).filter(Boolean)
   if (tokens.length === 0) return []
@@ -40,7 +40,7 @@ export function findFilesContaining(db: Database, name: string): string[] {
 }
 
 /**
- * Files containing `fragment` as a substring of any token — a superset of rg's
+ * Files containing `fragment` as a substring of any token — a superset of
  * substring hits because fragment chars all fall inside the token class.
  * Returns null when the fragment expands to more than MAX_EXPANDED_TERMS terms.
  */
